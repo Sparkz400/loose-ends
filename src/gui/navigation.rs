@@ -79,6 +79,7 @@ fn targets(shown: &[&Repo], selected: &HashSet<PathBuf>, ok: impl Fn(&Repo) -> b
 }
 
 /// Same text as a row's Check button.
+// shortcut: copies the formatting of the row's Check button in main.rs; make that button use this once main.rs is not shared by parallel branches.
 fn deps_text(p: &Path) -> String {
     let res = outdated(p);
     if res.is_empty() { return "no Cargo, npm or .NET project found".into(); }
@@ -114,6 +115,7 @@ impl App {
         if esc || (!self.search.is_empty() && ui.small_button("✕").on_hover_text("Clear the search").clicked()) {
             self.search.clear();
         }
+        // shortcut: filters and sorts the rows a second time per frame just to count them; pass the count in if big scans make the window slow.
         ui.label(format!("{} of {}", self.sorted().len(), self.repos.len()));
     }
 
@@ -211,6 +213,12 @@ mod tests {
         assert!(!matches_search(&r, "clean"), "state text is '2 changed', not 'clean'");
     }
 
+    fn order(all: &[Repo], col: Sort, desc: bool) -> Vec<String> {
+        let mut rows: Vec<&Repo> = all.iter().collect();
+        sort_rows(&mut rows, all, col, desc);
+        rows.iter().map(|r| r.name()).collect()
+    }
+
     #[test]
     fn sorts_groups_both_ways_with_worktrees_under_their_repo() {
         let all = vec![
@@ -222,19 +230,32 @@ mod tests {
             // A worktree whose repo is not in the scan is a group of its own, named after that repo.
             repo("/r/d-wt", Some("/r/d"), 0, 400),
         ];
-        let order = |col, desc| {
-            let mut rows: Vec<&Repo> = all.iter().collect();
-            sort_rows(&mut rows, &all, col, desc);
-            rows.iter().map(|r| r.name()).collect::<Vec<_>>()
-        };
         // Group a holds 110 like c: the tie goes by path in both directions, and the group stays whole.
-        assert_eq!(order(Sort::Junk, true), ["a", "a-x", "zz-wt", "c", "b", "d-wt"]);
-        assert_eq!(order(Sort::Junk, false), ["d-wt", "b", "a", "a-x", "zz-wt", "c"]);
+        assert_eq!(order(&all, Sort::Junk, true), ["a", "a-x", "zz-wt", "c", "b", "d-wt"]);
+        assert_eq!(order(&all, Sort::Junk, false), ["d-wt", "b", "a", "a-x", "zz-wt", "c"]);
         // A group's last commit is its newest one (a: 100, not the worktree's 0).
-        assert_eq!(order(Sort::Idle, false), ["a", "a-x", "zz-wt", "c", "b", "d-wt"]);
-        assert_eq!(order(Sort::Idle, true), ["d-wt", "b", "c", "a", "a-x", "zz-wt"]);
-        assert_eq!(order(Sort::Name, false), ["a", "a-x", "zz-wt", "b", "c", "d-wt"]);
-        assert_eq!(order(Sort::Name, true), ["d-wt", "c", "b", "a", "a-x", "zz-wt"]);
+        assert_eq!(order(&all, Sort::Idle, false), ["a", "a-x", "zz-wt", "c", "b", "d-wt"]);
+        assert_eq!(order(&all, Sort::Idle, true), ["d-wt", "b", "c", "a", "a-x", "zz-wt"]);
+        assert_eq!(order(&all, Sort::Name, false), ["a", "a-x", "zz-wt", "b", "c", "d-wt"]);
+        assert_eq!(order(&all, Sort::Name, true), ["d-wt", "c", "b", "a", "a-x", "zz-wt"]);
+    }
+
+    #[test]
+    fn branch_state_and_only_here_rank_by_the_whole_group() {
+        let file = |size| vec![Junk { path: ".env".into(), size }];
+        let mut all = vec![repo("/r/p", None, 0, 0), repo("/r/p-wt", Some("/r/p"), 0, 0), repo("/r/q", None, 0, 0)];
+        for r in &mut all { r.remotes = 1; }
+        // Each time the worktree puts group p ahead of q: first branch name, worst state, total size.
+        (all[1].branch, all[2].branch) = ("aaa".into(), "beta".into());
+        all[1].error = Some("slow".into());
+        all[2].changed = 1;
+        (all[0].local_files, all[1].local_files, all[2].local_files) = (file(10), file(100), file(50));
+        assert_eq!(order(&all, Sort::Branch, false), ["p", "p-wt", "q"]);
+        assert_eq!(order(&all, Sort::Branch, true), ["q", "p", "p-wt"]);
+        assert_eq!(order(&all, Sort::State, true), ["p", "p-wt", "q"]);
+        assert_eq!(order(&all, Sort::State, false), ["q", "p", "p-wt"]);
+        assert_eq!(order(&all, Sort::OnlyHere, true), ["p", "p-wt", "q"]);
+        assert_eq!(order(&all, Sort::OnlyHere, false), ["q", "p", "p-wt"]);
     }
 
     #[test]
