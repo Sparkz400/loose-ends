@@ -67,18 +67,21 @@ pub fn classify(stderr: &str) -> RemoteHealth {
 /// A repo's own config (it may come from a zip or a shared drive) names no program for it to run.
 pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String> {
     let names = crate::git(path, &["remote"])?;
-    // "<scope>\t<key> <value>" lines of the settings that name a program to run.
-    let set = crate::git(path, &["config", "--show-scope", "--get-regexp", r"^(core\.(sshcommand|gitproxy)|credential\..*helper)$"]).unwrap_or_default();
+    // The settings that name a program to run, as "<scope>\0<key>\n<value>\0" records: with -z a value's own
+    // newlines can't pose as another setting from another scope.
+    let set = crate::git(path, &["config", "-z", "--show-scope", "--get-regexp", r"^(core\.(sshcommand|gitproxy)|credential\..*helper)$"]).unwrap_or_default();
+    let fields: Vec<&str> = set.split('\0').collect();
+    // (scope, key, value); a key written without `=` has no value.
+    let entries: Vec<(&str, &str, Option<&str>)> = fields.chunks_exact(2)
+        .map(|r| r[1].split_once('\n').map_or((r[0], r[1], None), |(k, v)| (r[0], k, Some(v)))).collect();
     let repo_scope = |scope: &str| matches!(scope, "local" | "worktree");
-    let entries: Vec<(&str, &str)> = set.lines().filter_map(|l| l.split_once('\t')).collect();
-    let is_helper = |kv: &str| kv.split(' ').next().is_some_and(|k| k.starts_with("credential.") && k.ends_with(".helper"));
+    let is_helper = |key: &str| key.starts_with("credential.") && key.ends_with(".helper");
     // An empty credential.helper drops every helper read so far; then the user's own (system, global) are added back in order.
-    let helpers: Vec<String> = if entries.iter().any(|(scope, kv)| repo_scope(scope) && is_helper(kv)) {
-        std::iter::once("credential.helper=".to_string()).chain(entries.iter().filter(|(scope, kv)| !repo_scope(scope) && is_helper(kv))
-            .map(|(_, kv)| kv.split_once(' ').map_or(format!("{kv}="), |(k, v)| format!("{k}={v}")))).collect()
+    let helpers: Vec<String> = if entries.iter().any(|(scope, key, _)| repo_scope(scope) && is_helper(key)) {
+        std::iter::once("credential.helper=".to_string()).chain(entries.iter().filter(|(scope, key, _)| !repo_scope(scope) && is_helper(key))
+            .map(|(_, key, value)| value.map_or(key.to_string(), |v| format!("{key}={v}")))).collect()
     } else { Vec::new() };
-    let set_by = |key: &str, repo: bool| set.lines().filter_map(|l| l.split_once('\t'))
-        .any(|(scope, kv)| kv.split(' ').next() == Some(key) && repo == repo_scope(scope));
+    let set_by = |name: &str, repo: bool| entries.iter().any(|(scope, key, _)| *key == name && repo == repo_scope(scope));
     let env = |v: &str| std::env::var_os(v).is_some();
     // A user's own ssh setup (plink, a wrapper) wins; BatchMode only replaces git's default `ssh`, or one the repo's config
     // names, which git would take even over GIT_SSH (GIT_SSH_COMMAND still beats the -c below).
@@ -219,8 +222,10 @@ mod tests {
             ("remote.h.url", h_url.as_str()), ("credential.helper", "!git init -q ran-helper #")] {
             sh(&repo, &["config", k, v]);
         }
+        // A value with a newline must not pass for a helper from the user's own (global) config.
+        sh(&repo, &["config", "--add", "credential.helper", "x\nglobal\tcredential.helper !git init -q ran-forged #"]);
         let h = check_remotes(&repo).unwrap();
-        for ran in ["ran-ext", "ran-uploadpack", "ran-ssh", "ran-proxy", "ran-helper"] { assert!(!repo.join(ran).exists(), "{ran}: {h:?}"); }
+        for ran in ["ran-ext", "ran-uploadpack", "ran-ssh", "ran-proxy", "ran-helper", "ran-forged"] { assert!(!repo.join(ran).exists(), "{ran}: {h:?}"); }
         assert_eq!(h.iter().find(|r| r.0 == "l").unwrap().1, RemoteHealth::Ok, "a local remote still works");
         let _ = std::fs::remove_dir_all(&d);
         // Again with GIT_SSH set (plink users): git takes the repo's core.sshCommand over it. A child process, as the
