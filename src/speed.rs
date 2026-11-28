@@ -255,6 +255,8 @@ mod tests {
             ("build folder removed", &(|| fs::remove_dir_all(d.join("target")).unwrap())),
         ];
         let before = fp();
+        status(&d);
+        assert_eq!(fp(), before, "the scan's own git status, which looks into the nested clone, must not count");
         build_only();
         assert_eq!(fp(), before, "build output alone must not count");
         for (what, step) in steps {
