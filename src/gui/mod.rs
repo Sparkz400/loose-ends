@@ -10,6 +10,7 @@ mod settings;
 pub(crate) mod navigation;
 
 // [stash] module
+pub mod stash;
 
 // [remotes] module
 mod remotes;
