@@ -3,7 +3,7 @@
 //! in-process with gitoxide instead of three git processes. Rows are for display only: every action
 //! asks git again before it acts.
 
-use crate::{Config, Junk, Repo, git, normalize_url, parse_remotes, status};
+use crate::{Config, Junk, Repo, dir_size, git, normalize_url, parse_remotes, status};
 use rayon::prelude::*;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -25,18 +25,16 @@ fn stamp(p: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
 }
 
 /// One hash per entry below `dir` (path, and for files modified time and size), summed so the listing
-/// order does not matter. Leaves out `.git`, the inside of independent clones and of build folders:
-/// those in `build`, or with `None` every folder with a build-output name.
+/// order does not matter. Leaves out `.git` and the inside of build folders: those in `build`, or with
+/// `None` every folder with a build-output name.
 fn tree(dir: &Path, root: bool, cfg: &Config, build: Option<&[Junk]>) -> u64 {
     let Ok(rd) = fs::read_dir(dir) else { return 0 };
     let entries: Vec<fs::DirEntry> = rd.flatten().collect();
     let (mut own, mut build) = (0u64, build);
-    if !root && let Some(g) = entries.iter().find(|e| e.file_name() == ".git") {
-        // An independent clone: this repo's git status does not look inside it either.
-        if g.file_type().is_ok_and(|t| t.is_dir()) {
-            return 0;
-        }
-        // A submodule: its changes and commits show in this repo's status; its build folders are not in `build`.
+    if !root && entries.iter().any(|e| e.file_name() == ".git") {
+        // A submodule, or a nested clone with its own `.git` folder: if this repo tracks it as a gitlink, its changes and commits
+        // show in this repo's status. Telling an untracked clone apart needs the index, so its changes just cost a re-read.
+        // Its build folders are not in `build`.
         (own, build) = (git_state(dir, cfg), None);
     }
     // In parallel: a serial walk took 13 s on a repo with 300k files.
@@ -57,8 +55,13 @@ fn tree(dir: &Path, root: bool, cfg: &Config, build: Option<&[Junk]>) -> u64 {
         }
         // A folder counts by name only: its entries cover the rest, and NTFS updates a folder's time in its parent's listing late.
         let build_output = cfg.is_junk_name(&name.to_string_lossy()) && build.is_none_or(|b| b.iter().any(|j| j.path == p));
-        hash(&p).wrapping_add(if build_output { 0 } else { tree(&p, false, cfg, build) })
+        if build_output { hash((&p, holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, false, cfg, build)) }
     }).reduce(|| 0, u64::wrapping_add).wrapping_add(own)
+}
+
+/// A build-named folder that is or directly holds a repo may have the only copy of its commits, so the fingerprint sees one appear.
+fn holds_repo(p: &Path) -> bool {
+    p.join(".git").exists() || fs::read_dir(p).is_ok_and(|rd| rd.flatten().any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.path().join(".git").exists()))
 }
 
 /// What git keeps about a worktree's state: HEAD, index, refs, stashes, config, excludes.
@@ -113,10 +116,9 @@ fn reuse(prev: &Repo) -> Repo {
         r.error = Some(format!("git took longer than {} s at an earlier scan and nothing changed since, so it was not tried again. \
 More > Repair slow status fixes it.", crate::LOCAL_SECS));
     }
-    // Sizes are display-only and Clean reads them again. Ignored files' sizes stay right, except where they hold build output
-    // or an independent clone, whose insides the fingerprint leaves out.
-    // shortcut: a rebuild that changes nothing but build output keeps the old build folder size until anything else in the repo
-    // changes; re-size `r.junk` here if that matters (measured: rescan of 12 repos with 183 GB of build output 1.8-2.4 s, 4.3-6.2 s re-sized).
+    // Build output is the one part the fingerprint leaves out, and a rebuild changes nothing else, so its sizes (shown, sorted by
+    // and kept as history) are read again. Measured on 12 repos with 182 GB of it: rescan 0.4 s kept, 2.9 s re-sized; full scan 5 s.
+    r.junk.par_iter_mut().for_each(|j| j.size = dir_size(&j.path));
     r
 }
 
@@ -215,6 +217,14 @@ mod tests {
         let other = d.with_extension("other");
         let _ = fs::remove_dir_all(&other);
         sh(&d, &["clone", "-q", remote.to_str().unwrap(), other.to_str().unwrap()]);
+        // A nested clone the parent tracks as a gitlink though it keeps its own `.git` folder: its changes show in the parent's status.
+        let sub = d.join("sub");
+        write(&d, "sub/s.txt", "s");
+        sh(&sub, &["init", "-q"]);
+        sh(&sub, &["add", "."]);
+        sh(&sub, &["commit", "-qm", "s"]);
+        sh(&d, &["-c", "advice.addEmbeddedRepo=false", "add", "sub"]);
+        sh(&d, &["commit", "-qm", "gitlink"]);
         let cfg = Config::default();
         let row = status(&d);
         assert_eq!(row.junk.len(), 1, "only target/ is build output");
@@ -225,6 +235,8 @@ mod tests {
             ("add a file", &(|| write(&d, "new.txt", "n"))),
             ("delete a file", &(|| fs::remove_file(d.join("src/b.txt")).unwrap())),
             ("edit in a tracked bin/", &(|| write(&d, "bin/tool", "edited"))),
+            ("edit in a tracked nested clone", &(|| write(&d, "sub/s.txt", "edited"))),
+            ("commit in a tracked nested clone", &(|| sh(&sub, &["commit", "-qam", "s2"]))),
             ("commit", &(|| { sh(&d, &["add", "-A"]); sh(&d, &["commit", "-qm", "c"]); })),
             ("new branch", &(|| sh(&d, &["branch", "feature"]))),
             ("stash", &(|| { write(&d, "a.txt", "wip"); sh(&d, &["stash", "-q"]); })),
@@ -236,6 +248,10 @@ mod tests {
                 sh(&d, &["fetch", "-q"]);
             })),
             ("config", &(|| sh(&d, &["config", "user.name", "someone"]))),
+            // Such a folder is no longer build output, though the last row still lists it.
+            ("build folder made a repo", &(|| sh(&d, &["init", "-q", "target"]))),
+            ("build folder no longer a repo", &(|| fs::remove_dir_all(d.join("target/.git")).unwrap())),
+            ("a repo inside a build folder", &(|| sh(&d, &["init", "-q", "target/dep"]))),
             ("build folder removed", &(|| fs::remove_dir_all(d.join("target")).unwrap())),
         ];
         let before = fp();
@@ -271,6 +287,10 @@ mod tests {
         let prev = Repo { changed: 7, ..second };
         let again = status_cached(&d, std::slice::from_ref(&prev), &found, &cfg);
         assert!(again.reused && again.changed == 7);
+        // A rebuild changes nothing but build output, so a reused row sizes it again.
+        write(&d, "target/out", "rebuilt, bigger");
+        let rebuilt = status_cached(&d, std::slice::from_ref(&prev), &found, &cfg);
+        assert!(rebuilt.reused && rebuilt.junk_bytes() == 15, "{:?}", rebuilt.junk);
 
         // A worktree row is kept only while its main repo's row is in the scan.
         let wt = Repo { main_repo: Some(d.clone()), ..prev.clone() };
