@@ -62,8 +62,9 @@ impl App {
             if let Some(m) = &main {
                 ui.weak(format!("Shared with the main repo {}; Apply changes the files there.", m.display()));
             }
+            // Each column in its own vertical ui: a scroll area's content takes its parent's layout.
             ui.horizontal_top(|ui| {
-                egui::ScrollArea::vertical().id_salt("stash list").max_height(440.0).show(ui, |ui| {
+                ui.vertical(|ui| egui::ScrollArea::vertical().id_salt("stash list").max_height(440.0).show(ui, |ui| {
                     ui.set_width(300.0);
                     for (i, s) in d.list.iter().enumerate() {
                         let text = format!("stash@{{{}}}   {}   {} file(s)\n{}", s.index, s.date(), s.files, s.message);
@@ -71,17 +72,17 @@ impl App {
                             pick = Some(i);
                         }
                     }
-                });
+                }));
                 ui.separator();
                 // Only the visible lines are laid out, so a long patch stays smooth.
                 let lines: Vec<&str> = d.patch.lines().collect();
                 let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-                egui::ScrollArea::both().id_salt("stash patch").max_width(720.0).max_height(440.0).auto_shrink(false)
+                ui.vertical(|ui| egui::ScrollArea::both().id_salt("stash patch").max_width(720.0).max_height(440.0).auto_shrink(false)
                     .show_rows(ui, row_height, lines.len(), |ui, rows| {
                         for l in &lines[rows] {
                             ui.add(egui::Label::new(egui::RichText::new(*l).monospace()).extend());
                         }
-                    });
+                    }));
             });
             ui.separator();
             let s = &d.list[d.chosen];

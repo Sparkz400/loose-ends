@@ -1,7 +1,7 @@
 //! Stashes: list, show as a patch, apply, and drop after writing a backup that can bring the stash back.
 //! Everything but the drop itself goes by commit hash, since `stash@{n}` shifts when stashes come and go.
 
-use crate::{civil, fmt_bytes, git, main_repo_of, now, quiet};
+use crate::{civil, fmt_bytes, git, git_with_limit, main_repo_of, now, quiet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -111,7 +111,8 @@ pub fn apply_stash(path: &Path, hash: &str) -> Result<(), String> {
     if !git(&repo, &["status", "--porcelain", "-z"])?.is_empty() {
         return Err("not applied: the repo has changed or untracked files; commit or stash them first".into());
     }
-    let Err(e) = git(&repo, &["stash", "apply", hash]) else { return Ok(()) };
+    // A long limit: stopping git halfway would leave a half-applied tree (large LFS files can take minutes).
+    let Err(e) = git_with_limit(&repo, &["stash", "apply", hash], 1800) else { return Ok(()) };
     // git prints CONFLICT lines on stdout, so ask for the conflicted files instead.
     let conflicts = git(&repo, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
     if conflicts.trim().is_empty() {
@@ -129,7 +130,8 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
     let at = format!("stash@{{{index}}}");
     let moved = || Err(format!("not dropped: {at} is no longer the stash you chose (the stash list changed); open the list again"));
     let list = list_raw(&repo)?;
-    let Some(s) = list.get(index).filter(|s| s.hash == hash) else { return moved() };
+    // By hash for the message; whether it still sits at `index` is checked right before the drop.
+    let Some(s) = list.iter().find(|s| s.hash == hash) else { return moved() };
     let patch = stash_diff(&repo, hash, &["-p", "--binary"])?;
 
     let folder = std::path::absolute(dir).map_err(|e| e.to_string())?.join("stashes");
@@ -159,7 +161,7 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
         let _ = fs::remove_file(&out);
         return Err(format!("not dropped: could not write the backup {}: {e}", out.display()));
     }
-    // git drops by index only, so check again right before it.
+    // git drops by index only, and indices shift when stashes come and go: check right before.
     if !git(&repo, &["rev-parse", "--verify", "-q", &at]).is_ok_and(|h| h.trim() == hash) {
         let _ = fs::remove_file(&out);
         return moved();
@@ -248,7 +250,7 @@ mod tests {
         sh(&d, &["stash", "push", "-q", "-m", "third"]);
         assert!(drop_stash(&d, 1, &first, &out).unwrap_err().contains("no longer"));
         assert_eq!(stashes(&d).unwrap().len(), 3);
-        assert!(!out.join("stashes").exists() || fs::read_dir(out.join("stashes")).unwrap().count() == 0);
+        assert_eq!(fs::read_dir(out.join("stashes")).unwrap().count(), 0, "the refused drop's backup must be removed");
 
         let backup = drop_stash(&d, 2, &first, &out).unwrap();
         let left: Vec<String> = stashes(&d).unwrap().into_iter().map(|s| s.message).collect();
