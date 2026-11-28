@@ -6,6 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod config;
+pub use config::{Config, config, set_config};
+
+// ---- feature modules: each feature declares its own module under its marker ----
+// [speed] modules
+
+// [backup] modules
+
+// [stash] modules
+
+// [remotes] modules
+
+// [settings] modules
+
+
 /// Folder names that count as rebuildable build output. A folder is only offered for
 /// cleaning when git also reports it as a whole ignored directory, so a tracked `bin/` is safe.
 pub const JUNK: &[&str] = &[
@@ -54,6 +69,12 @@ pub struct Repo {
     /// git does not back them up, so they exist only on this disk.
     pub local_files: Vec<Junk>,
     pub error: Option<String>,
+    // [speed] fields
+
+    // [stash] fields
+
+    // [remotes] fields
+
 }
 
 impl Repo {
@@ -97,6 +118,8 @@ impl Repo {
         if self.upstream.is_none() && self.last_commit.is_some() && self.remotes > 0 && self.branch != "(detached)" { s.push("no upstream".into()); }
         if self.stashes > 0 { s.push(format!("{} stash", self.stashes)); }
         if !self.clones.is_empty() { s.push(format!("{} other clone(s)", self.clones.len())); }
+        // [remotes] state text
+
         if s.is_empty() { "clean".into() } else { s.join(", ") }
     }
     pub fn idle_text(&self) -> String {
@@ -134,6 +157,9 @@ pub fn find_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    if config().ignores(dir) {
+        return;
+    }
     // `.git` is a folder in normal repos and a file in worktrees and submodules.
     if dir.join(".git").exists() {
         out.push(dir.to_path_buf());
@@ -148,7 +174,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || SKIP.contains(&name.as_ref()) || JUNK.contains(&name.as_ref()) {
+        if name.starts_with('.') || SKIP.contains(&name.as_ref()) || config().is_junk_name(&name) {
             continue;
         }
         walk(&e.path(), out);
@@ -234,6 +260,7 @@ pub struct Status {
 }
 
 pub fn parse_status(out: &str) -> Status {
+    let cfg = config();
     let mut s = Status::default();
     let r = &mut s.repo;
     let mut tokens = out.split('\0');
@@ -252,7 +279,7 @@ pub fn parse_status(out: &str) -> Status {
             // Only whole ignored directories (trailing '/') can be junk; single ignored files never are.
             if let Some(dir) = p.strip_suffix('/') {
                 let last = dir.rsplit('/').next().unwrap_or(dir);
-                if JUNK.contains(&last) { s.junk.push(dir.to_string()) } else { s.ignored_dirs.push(dir.to_string()) }
+                if cfg.is_junk_name(last) { s.junk.push(dir.to_string()) } else { s.ignored_dirs.push(dir.to_string()) }
             } else {
                 s.ignored_files.push(p.to_string());
             }
@@ -358,6 +385,14 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
 /// Like [`scan`], but hands over each repo as soon as it is read, so a slow repo doesn't hold
 /// back the others. Returns every repo path found. The caller runs [`link`] on its collection.
 pub fn scan_each(roots: &[PathBuf], on_repo: impl Fn(Repo) + Sync + Send) -> Vec<PathBuf> {
+    scan_each_cached(roots, &[], on_repo)
+}
+
+/// [`scan_each`] that may reuse rows of `previous` (the last scan's results) for repos that
+/// did not change. Rows from here are for display only: every action re-checks git first.
+pub fn scan_each_cached(roots: &[PathBuf], previous: &[Repo], on_repo: impl Fn(Repo) + Sync + Send) -> Vec<PathBuf> {
+    let _ = previous; // [speed] reuse unchanged rows
+
     let paths = find_repos(roots);
     paths.par_iter().for_each(|p| on_repo(status(p)));
     paths
