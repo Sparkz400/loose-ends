@@ -1,3 +1,5 @@
+<img src="assets/icon.png" alt="loose-ends icon: a loose thread with frayed ends" width="96" align="right">
+
 # loose-ends
 
 [![CI](https://github.com/Sparkz400/loose-ends/actions/workflows/ci.yml/badge.svg)](https://github.com/Sparkz400/loose-ends/actions/workflows/ci.yml)
