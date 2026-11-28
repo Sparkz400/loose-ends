@@ -222,7 +222,7 @@ impl crate::App {
             ui.add_space(16.0);
             ui.heading("Over time");
             let h = latest_series(&self.overview_history);
-            if let Some(s) = h.last() {
+            if let Some(s) = h.last().filter(|s| !s.roots.is_empty()) {
                 ui.weak(format!("Scans of {}", s.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
             }
             line_chart(ui, &h, crate::now());
