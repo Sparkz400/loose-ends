@@ -100,20 +100,19 @@ pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String>
     }
     // Last, so it wins even where the user allowed it: the URL may come from the repo, and ext:: runs a program.
     own.push(("protocol.ext.allow".into(), Some("never".into())));
-    let outside = std::env::temp_dir();
-    // ls-remote needs no repo; a git dir that does not exist means none is looked for (a shared /tmp may hold a .git).
-    let no_repo = outside.join("loose-ends-no-such-git-dir");
+    // A path below a file: nobody can ever create it, unlike a name in a shared /tmp. As the git dir it means no repo
+    // is looked for (/tmp may hold someone's .git); as the global config it reads as empty.
+    let nowhere = std::env::current_exe().map_err(|e| e.to_string())?.join("no-such-path");
     Ok(names.lines().filter(|n| !n.is_empty()).map(|name| {
         let health = match crate::git(path, &["remote", "get-url", "--", name]) {
             Err(e) => RemoteHealth::Unreachable(e),
             Ok(url) => {
                 let url = from_repo(url.trim(), path);
                 let mut cmd = quiet("git");
-                cmd.current_dir(&outside).args(["ls-remote", "--heads", "--", &url]).env("GIT_DIR", &no_repo);
+                cmd.current_dir(std::env::temp_dir()).args(["ls-remote", "--heads", "--", &url]).env("GIT_DIR", &nowhere);
                 // The settings go in as `git -c` would (GIT_CONFIG_COUNT takes any key, '=' and all), so system and
-                // global config are not read again; a name that is no file reads as empty.
-                cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", outside.join("loose-ends-no-such-gitconfig"))
-                    .env("GIT_CONFIG_COUNT", own.len().to_string());
+                // global config are not read again.
+                cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", &nowhere).env("GIT_CONFIG_COUNT", own.len().to_string());
                 for v in ["GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"] { cmd.env_remove(v); }
                 for (i, (k, v)) in own.iter().enumerate() {
                     cmd.env(format!("GIT_CONFIG_KEY_{i}"), k);
