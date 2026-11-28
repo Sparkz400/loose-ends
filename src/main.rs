@@ -155,6 +155,8 @@ struct App {
 
     // [overview] fields
     overview_open: bool,
+    /// The folders the running (or last) scan covers, frozen while it runs because the Folders field stays editable.
+    overview_roots: Vec<PathBuf>,
     /// Totals after each scan, oldest first, for the "Disk overview" line chart.
     overview_history: Vec<gui::overview::Snapshot>,
 
@@ -197,12 +199,14 @@ impl App {
 
             // [overview] field init
             overview_open: false,
+            overview_roots: vec![],
             overview_history: storage.and_then(|s| eframe::get_value(s, "overview_history")).unwrap_or_default(),
 
         };
         // [settings] after load
 
         // [overview] after load
+        app.overview_roots = app.root_paths();
 
 
         app.start_scan();
@@ -463,6 +467,7 @@ impl eframe::App for App {
                 // [remotes] toolbar buttons
 
                 // [overview] toolbar buttons
+                if !self.scanning { self.overview_roots = self.root_paths(); }
                 if ui.button("Overview…").on_hover_text("Which repos hold the build output, and how the total changed over time").clicked() {
                     self.overview_open = true;
                 }
