@@ -27,10 +27,13 @@ For every repo below the folders you choose:
 
 - **Clean**: move chosen build folders to the trash (never a permanent delete). One repo at a time, or **Clean all stale** for repos with nothing unfinished and no commit for N days.
 - **Push**: push branches that are ahead, after a preview. Plain `git push`, never forced. Branches that diverged or whose upstream was deleted are skipped. Branches that don't exist on the remote yet start unticked.
-- **Archive**: for a repo whose work is all on a remote (no changes, untracked files, stashes, unpushed commits or linked worktrees), pack it into `<name>-<date>.tar.gz` in an archive folder, then move the repo folder to the trash. The archive holds the git history and every file except build output, including ignored files like `.env`. Before anything moves, the archive is read back and must contain every tracked file and the history.
+- **Find and sort**: a search box (Ctrl+F) filters by repo name, path, branch or state. Click a column header to sort by it, and again to reverse. Tick rows to run **Clean…**, **Fetch** or **Check dependencies** on all of them at once.
+- **Check remotes**: `git ls-remote` against every remote of every repo (toolbar, a row's **Check remote**, or `loose-ends-cli --check-remotes`), never asking for a password. A remote that no longer exists counts as unfinished and blocks Archive, since commits that look pushed to it may be gone. **Only remote problems** lists the repos affected. It uses the network, so it runs only when you ask.
+- **Disk overview** (**Overview…**): which repo groups hold the build output and the files that exist only here, and a chart of how the totals changed over past scans.
+- **Archive**: for a repo whose work is all on a remote (no changes, untracked files, stashes, unpushed commits, linked worktrees, or a remote that Check remotes found deleted), pack it into `<name>-<date>.tar.gz` in an archive folder, then move the repo folder to the trash. The archive holds the git history and every file except build output, including ignored files like `.env`. Before anything moves, the archive is read back and must contain every tracked file and the history.
 - **Restore**: unpack an archive back to where the repo was, or to a folder you pick. The archive is checked first: every entry must sit inside its one repo folder, and the target folder must not exist yet.
 - **Tidy branches and worktrees**: delete local branches already merged into the default branch (`git branch -d`, which refuses anything unmerged), and remove merged worktrees that have no changes. The worktree folder goes to the trash, then `git worktree prune` runs. Branches whose remote branch was deleted but that still have unmerged commits are listed and kept.
-- **Stashes**: list a repo's stashes, read each one as a patch (untracked files included), apply one into a working tree without changes or untracked files (the stash is kept, conflicts are named), or drop one. Before a drop, the whole patch is saved in a `stashes` folder inside the archive folder, as `<repo>-stash-<date>-<n>.patch`, with the `git stash store` command that brings the stash back until git's garbage collection removes it. A drop is refused when `stash@{n}` is no longer the stash you picked. All worktrees of a repo share its stashes; Apply on a linked worktree writes into the main worktree (for a worktree of a bare repo, into itself).
+- **Stashes**: list a repo's stashes, read each one as a patch (untracked files included), apply one into a working tree without changes or untracked files (the stash is kept, conflicts are named, and a file git ignores is never overwritten), or drop one. Before a drop, the whole patch is saved in a `stashes` folder inside the archive folder, as `<repo>-stash-<date>-<n>.patch` (plus `.staged.patch` when the staged changes differ), with the `git stash store` command that brings the stash back until git's garbage collection removes it. A drop is refused when `stash@{n}` is no longer the stash you picked. All worktrees of a repo share its stashes; Apply on a linked worktree writes into the main worktree (for a worktree of a bare repo, into itself).
 - **Fetch**: per repo or for all, `git fetch --all --prune`, so "behind" and "not pushed" match the remotes. Scans themselves never touch the network.
 - **Repair slow status**: a repo whose status times out (often large Git LFS files with outdated index entries) can let git re-check its files once and save the result, so later scans are fast.
 - **Weekly reminder**: on Windows, a Task Scheduler task opens the window on Mondays if build output exceeds a threshold. On Linux the window shows a crontab line to add.
@@ -54,7 +57,7 @@ Additional guards:
 - Symlinks and junctions are not followed when sizing (pnpm-style `node_modules`).
 - On Windows, a folder too big for the Recycle Bin is refused and reported, not deleted. This is the behaviour of the `trash` crate, not something tested here with a real oversized folder.
 
-loose-ends never fetches, and it doesn't take git's index lock, so it doesn't interfere with an open IDE. It switches off `core.fsmonitor` on every git call, so a repo's own config can't make a scan run a program. Each git call has a time limit: a repo that takes longer than 30 s (for example huge Git LFS files with a stale index) shows as an error row instead of stalling the scan. Rows appear as each repo is read, and a row can be acted on as soon as it is fresh; rows still waiting show the previous scan's results.
+loose-ends never fetches, and it doesn't take git's index lock, so it doesn't interfere with an open IDE. It switches off `core.fsmonitor` on every git call, so a repo's own config can't make a scan start a file watcher (a clean filter it names can still run when git reads a changed file). Each git call has a time limit: a repo that takes longer than 30 s (for example huge Git LFS files with a stale index) shows as an error row instead of stalling the scan. Rows appear as each repo is read, and a row can be acted on as soon as it is fresh; rows still waiting show the previous scan's results. A rescan keeps the row of a repo whose files and git state did not change, instead of running `git status` again, and reads history, remotes and unpushed commits with gitoxide instead of git processes. Only the sizes of its build output are read again.
 
 ## Install
 
@@ -79,8 +82,10 @@ loose-ends-cli --stale 60       # only repos with nothing unfinished and no comm
 loose-ends-cli --duplicates     # only repos cloned from the same remote as another, with where
 loose-ends-cli --local          # list files that exist only on this disk (.env, local databases)
 loose-ends-cli --stashes        # list each repo's stashes with date and message
+loose-ends-cli --check-remotes  # also ask every remote whether it still exists (needs the network)
 loose-ends-cli --outdated       # also check dependencies (slow, needs the network; see below)
 loose-ends-cli --backup ~/backups ~/code   # back up the files that exist only on this disk (see below)
+loose-ends-cli --unfinished --backup ~/backups ~/code   # the same, for the unfinished repos only
 ```
 
 Separate several folders in the window with `;` on Windows and `:` on Linux.
@@ -123,14 +128,14 @@ Only check repos you trust. In the window it runs one repo at a time, when you c
 
 ### Backing up files that exist only here
 
-**Back up local files…** (toolbar, or a row's **More** menu) and `loose-ends-cli --backup DIR` pack the **Only here** files of the chosen repos into `DIR/loose-ends-backup-YYYY-MM-DD-HHMM.tar.gz`. The default folder is `~/loose-ends-backups`, and the time in the name is UTC.
+**Back up local files…** (toolbar, or a row's **More** menu) and `loose-ends-cli --backup DIR` pack the **Only here** files of the chosen repos into `DIR/loose-ends-backup-YYYY-MM-DD-HHMM.tar.gz`. The default folder is `~/loose-ends-backups`, and the time in the name is UTC. The CLI backs up every scanned repo, or with `--unfinished`, `--stale` or `--duplicates` the repos those leave.
 - Inside the archive, each repo is a folder with its folder name. Repos that share a name get their parent folders too, such as `work/app/` and `old/app/`.
 - Each repo is read fresh. Build output inside an included folder (`local/tool/node_modules`, also inside a worktree or clone there) is left out. The archive is read back, and it is deleted if an entry is missing or one nobody expected is in it.
 - An existing backup is never overwritten. The backup folder must not be inside a git repo, where the archive could be committed.
-- These are left out and reported, not dropped silently: names tar would misread (leading `-` or `@`, wildcard characters, and on Windows non-ASCII), links (symlinks and junctions, which Windows' `tar` would follow out of the repo), and repos that cannot be told apart in the archive (the same folders on two drives).
+- These are left out and reported, not dropped silently: names tar would misread (leading `-` or `@`, wildcard characters, and on Windows non-ASCII), links (symlinks and junctions, which Windows' `tar` would follow out of the repo), sockets, and repos that cannot be told apart in the archive (the same folders on two drives). An included file or folder holding something that cannot be read (another user's files, such as a Docker volume) is left out as a whole, so the other repos are still backed up.
 - **The archive holds secrets** such as `.env` files and keys, unencrypted. Keep it on an encrypted or offline drive. On Linux it is readable only by you (`0600`).
 
-A weekly backup can run on Mondays at 10:05 and covers every repo below the scanned folders. On Windows, a Task Scheduler task `loose-ends-backup` runs `loose-ends --backup DIR FOLDERS…`, which opens no window. On Linux the dialog shows a crontab line. Problems of the weekly run go to `last-backup-error.txt` in the backup folder.
+A weekly backup can run on Mondays at 10:05 and covers every repo below the scanned folders. On Windows, a Task Scheduler task `loose-ends-backup` runs `loose-ends --backup DIR FOLDERS…`, which opens no window. On Linux the dialog shows a crontab line. Problems of the weekly run, a settings file it could not use among them, go to `last-backup-error.txt` in the backup folder.
 
 ## Known limits
 
@@ -140,6 +145,11 @@ A weekly backup can run on Mondays at 10:05 and covers every repo below the scan
 - **Linux reminder:** the reminder is a crontab line you add yourself. Cron needs `DISPLAY` to open a window.
 - **Backup on Windows:** Windows' own `tar` reads paths in the system code page. Repos whose folder path has non-ASCII letters are skipped. So is an included file or folder holding a name with letters that code page has no stand-in for, such as `会议.md`. Both are reported.
 - **Backup of nested repos:** inside a worktree or clone in an ignored folder, only `target`, `node_modules`, `__pycache__` and `.venv` count as build output.
+- **Backup on Linux:** file names go on `tar`'s command line, so a backup of more than about 30,000 single ignored files (such as an in-tree kernel build) fails with "Argument list too long".
+- **Clones deep inside build folders:** a repo more than two folders below a build-named folder (`target/a/b/clone`) is not seen, so that folder counts as build output.
+- **Faster rescans:** a change is seen through modified times and sizes. An edit that keeps both (within the clock's resolution on FAT drives, or a file still held open on NTFS) shows once anything else in the repo changes. A repo with folders more than 64 levels deep is read by git on every scan.
+- **Check remotes:** Archive goes by the last check, so a remote deleted since then is not noticed until you check again. On Linux a remote on a drive that is not mounted looks deleted. A credential helper named in a repo's own config still runs when an HTTPS remote asks for a login.
+- **Window icon on Linux:** under Wayland the dock shows a generic icon. Wayland takes it from a `.desktop` file, which the release does not ship.
 - **No macOS support.**
 
 ## Contributing
