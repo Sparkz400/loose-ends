@@ -41,7 +41,8 @@ pub fn main_worktree(path: &Path) -> Result<Option<PathBuf>, String> {
     let mut first = out.split("\n\n").next().unwrap_or_default().lines();
     let main = first.next().and_then(|l| l.strip_prefix("worktree ")).map(PathBuf::from);
     if first.any(|l| l == "bare") { return Ok(None) }
-    Ok(main.filter(|m| fs::canonicalize(m).ok() != fs::canonicalize(path).ok()))
+    // Without a `<tree>/.git` (submodule, --separate-git-dir) git names the git dir here: no main tree known.
+    Ok(main.filter(|m| m.join(".git").exists() && fs::canonicalize(m).ok() != fs::canonicalize(path).ok()))
 }
 
 fn list_raw(repo: &Path) -> Result<Vec<Stash>, String> {
@@ -317,13 +318,19 @@ mod tests {
         sh(d, &["commit", "-qm", "init"]);
     }
 
-    #[test]
-    fn worktrees_reach_their_own_repos_stashes() {
-        let d = std::env::temp_dir().join(format!("loose-ends-stash-wt-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let read = |p: PathBuf| fs::read_to_string(p).unwrap();
+    fn read(p: PathBuf) -> String {
+        fs::read_to_string(p).unwrap()
+    }
 
-        // A worktree of a bare repo that sits inside another repo with a stash of its own.
+    fn fixture(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("loose-ends-stash-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    #[test]
+    fn worktree_of_a_bare_repo_inside_another_repo() {
+        let d = fixture("bare");
         let outer = d.join("outer");
         repo(&outer);
         write(&outer, "a.txt", "outer\n");
@@ -343,8 +350,13 @@ mod tests {
         assert!(b.file_name().unwrap().to_string_lossy().starts_with("wt-stash-"));
         assert!(stashes(&wt).unwrap().is_empty());
         assert_eq!(stashes(&outer).unwrap()[0].message, "On main: outer");
+        let _ = fs::remove_dir_all(&d);
+    }
 
-        // A worktree linked by a relative path (git 2.48+; older git links it by an absolute one).
+    #[test]
+    fn worktree_linked_by_a_relative_path() {
+        // git 2.48+; older git links it by an absolute path.
+        let d = fixture("rel");
         let main = d.join("main");
         repo(&main);
         sh(&main, &["-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "../rel"]);
@@ -356,6 +368,13 @@ mod tests {
         assert_eq!(main_worktree(&main).unwrap(), None);
         apply_stash(&rel, &l[0].hash).unwrap();
         assert_eq!((read(main.join("a.txt")), read(rel.join("a.txt"))), ("in rel\n".into(), "x\n".into()), "applied into the main worktree");
+
+        // A git dir kept elsewhere: git reports that dir as the main worktree, so Apply stays in the row.
+        let sep = d.join("sep");
+        sh(&d, &["init", "-q", "--separate-git-dir", "sep.git", "sep"]);
+        sh(&sep, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        sh(&sep, &["worktree", "add", "-q", "../sepwt"]);
+        assert_eq!((main_worktree(&sep).unwrap(), main_worktree(&d.join("sepwt")).unwrap()), (None, None));
         let _ = fs::remove_dir_all(&d);
     }
 }
