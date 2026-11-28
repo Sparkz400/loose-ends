@@ -55,13 +55,8 @@ fn tree(dir: &Path, root: bool, cfg: &Config, build: Option<&[Junk]>) -> u64 {
         }
         // A folder counts by name only: its entries cover the rest, and NTFS updates a folder's time in its parent's listing late.
         let build_output = cfg.is_junk_name(&name.to_string_lossy()) && build.is_none_or(|b| b.iter().any(|j| j.path == p));
-        if build_output { hash((&p, holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, false, cfg, build)) }
+        if build_output { hash((&p, crate::holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, false, cfg, build)) }
     }).reduce(|| 0, u64::wrapping_add).wrapping_add(own)
-}
-
-/// A build-named folder that is or directly holds a repo may have the only copy of its commits, so the fingerprint sees one appear.
-fn holds_repo(p: &Path) -> bool {
-    p.join(".git").exists() || fs::read_dir(p).is_ok_and(|rd| rd.flatten().any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.path().join(".git").exists()))
 }
 
 /// What git keeps about a worktree's state: HEAD, index, refs, stashes, config, excludes.
