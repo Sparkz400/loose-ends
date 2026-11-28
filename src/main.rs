@@ -42,6 +42,10 @@ fn main() -> eframe::Result {
     }
     let viewport = egui::ViewportBuilder::default().with_inner_size([1250.0, 720.0]).with_app_id("loose-ends");
     // [icon] window icon
+    let viewport = match eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        Ok(icon) => viewport.with_icon(icon),
+        Err(_) => viewport, // better no icon than no window
+    };
 
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("loose-ends", options, Box::new(move |cc| Ok(Box::new(App::new(cc, roots, remind)))))
