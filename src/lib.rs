@@ -1293,7 +1293,8 @@ mod tests {
     #[test]
     fn very_deep_folders_are_measured_and_searched() {
         let d = std::env::temp_dir().join(format!("loose-ends-deep-size-{}", std::process::id()));
-        let leaf = (0..4000).fold(d.clone(), |p, _| p.join("d"));
+        // Deep enough that recursion overflowed here; a Linux path stops at 4096 bytes.
+        let leaf = (0..if cfg!(windows) { 4000 } else { 1800 }).fold(d.clone(), |p, _| p.join("d"));
         fs::create_dir_all(&leaf).unwrap();
         fs::write(leaf.join("f"), "12345").unwrap();
         fs::write(d.join("g"), "123").unwrap();
