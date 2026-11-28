@@ -80,6 +80,8 @@ enum Msg {
     // [settings] messages
 
     // [navigation] messages
+    /// Dependency check results of several repos, from one job.
+    DepsChecked(Vec<(PathBuf, String)>),
 
     // [stash] messages
 
@@ -91,8 +93,9 @@ enum Msg {
 
 }
 
-#[derive(PartialEq, Clone, Copy, serde::Serialize, serde::Deserialize)]
-enum Sort { Junk, Idle, Name }
+/// The sort column. Saved by name, so the old names (Junk, Idle, Name) must stay.
+#[derive(PartialEq, Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+enum Sort { Junk, Idle, Name, Branch, State, OnlyHere }
 
 /// One repo in the clean dialog, with a checkbox per folder.
 struct CleanItem {
@@ -155,6 +158,12 @@ struct App {
     config_error: Option<String>,
 
     // [navigation] fields
+    /// Rows must match this to be shown.
+    search: String,
+    /// The sort column's header was clicked again: sort against its usual direction.
+    sort_reversed: bool,
+    /// Ticked rows. Actions use only the ones currently shown.
+    selected: HashSet<PathBuf>,
 
     // [stash] fields
 
@@ -196,6 +205,8 @@ impl App {
             settings: None, config_error: None,
 
             // [navigation] field init
+            search: String::new(), selected: HashSet::new(),
+            sort_reversed: storage.and_then(|s| eframe::get_value(s, "sort_reversed")).unwrap_or(false),
 
             // [stash] field init
 
@@ -318,6 +329,11 @@ impl App {
                 // [settings] message handling
 
                 // [navigation] message handling
+                Msg::DepsChecked(rows) => {
+                    self.busy = None;
+                    self.status = format!("Checked dependencies of {} repo(s).", rows.len());
+                    self.deps.extend(rows);
+                }
 
                 // [stash] message handling
 
@@ -373,25 +389,11 @@ impl App {
     fn sorted(&self) -> Vec<&Repo> {
         let mut shown: Vec<&Repo> = self.repos.iter()
             .filter(|r| (!self.only_unfinished || r.unfinished()) && (!self.only_junk || r.junk_bytes() > 0) && (!self.only_clones || !r.clones.is_empty()))
+            .filter(|r| gui::navigation::matches_search(r, &self.search))
             .collect();
         shown.retain(|r| !self.only_remote_problems || r.remote_problem());
         // Rank groups by their combined value, keep worktrees under their repo.
-        let groups = self.groups();
-        let mut group_last: HashMap<&Path, i64> = HashMap::new();
-        for r in &self.repos {
-            let l = group_last.entry(group_key(r).0).or_insert(i64::MIN);
-            *l = (*l).max(r.last_commit.unwrap_or(i64::MIN));
-        }
-        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        shown.sort_by(|a, b| {
-            let (ga, gb) = (group_key(a).0, group_key(b).0);
-            let primary = match self.sort {
-                Sort::Junk => groups[gb].0.cmp(&groups[ga].0),
-                Sort::Idle => group_last[ga].cmp(&group_last[gb]),
-                Sort::Name => name(ga).cmp(&name(gb)),
-            };
-            primary.then(ga.cmp(gb)).then(group_key(a).1.cmp(&group_key(b).1)).then(a.name().cmp(&b.name()))
-        });
+        gui::navigation::sort_rows(&mut shown, &self.repos, self.sort, self.sort_desc());
         shown
     }
 }
@@ -432,6 +434,7 @@ impl eframe::App for App {
         // [settings] save
 
         // [navigation] save
+        eframe::set_value(storage, "sort_reversed", &self.sort_reversed);
 
         // [stash] save
 
@@ -500,17 +503,13 @@ impl eframe::App for App {
                 ui.checkbox(&mut self.only_junk, "Only with junk");
                 ui.checkbox(&mut self.only_clones, "Only duplicate clones");
                 // [navigation] filter row
+                self.search_box(ui);
 
                 // [remotes] filter row
                 ui.checkbox(&mut self.only_remote_problems, "Only remote problems")
                     .on_hover_text("Repos whose last remote check found a remote that is gone, refused the login or did not answer");
 
 
-                ui.separator();
-                ui.label("Sort:");
-                ui.radio_value(&mut self.sort, Sort::Junk, "junk size");
-                ui.radio_value(&mut self.sort, Sort::Idle, "oldest commit");
-                ui.radio_value(&mut self.sort, Sort::Name, "name");
                 ui.separator();
                 ui.label("Stale after");
                 ui.add(egui::DragValue::new(&mut self.stale_days).range(1..=3650).suffix(" days"));
@@ -531,14 +530,14 @@ impl eframe::App for App {
             let mut action: Option<(Action, PathBuf)> = None;
             let groups = self.groups();
             let shown = self.sorted();
+            let mut nav = self.selection_bar(ui, &shown);
             egui::ScrollArea::vertical().max_height(ui.available_height() - 64.0).show(ui, |ui| {
-                egui::Grid::new("repos").striped(true).num_columns(8).show(ui, |ui| {
-                    for h in ["Repo", "Branch", "State", "Junk", "Only here", "Last commit", "Dependencies", ""] {
-                        ui.strong(h);
-                    }
+                egui::Grid::new("repos").striped(true).num_columns(9).show(ui, |ui| {
+                    self.header_row(ui, &shown, &mut nav);
                     ui.end_row();
                     for r in &shown {
                         let ready = self.ready(r);
+                        self.select_cell(ui, r, &mut nav);
                         let label = if r.main_repo.is_some() { format!("   └ {}", r.name()) } else { r.name() };
                         let hover = match &r.main_repo {
                             Some(m) => format!("{}\nWorktree of {}", r.path.display(), m.display()),
@@ -653,6 +652,7 @@ impl eframe::App for App {
                     }
                 });
             });
+            self.apply_clicks(nav);
             if let Some(p) = clicked_clean { self.confirm_clean(vec![p]); }
             if let Some(p) = clicked_push { self.job("Reading branches…", move || Msg::Branches(p.clone(), loose_ends::branches(&p))); }
             if let Some(p) = clicked_deps {
