@@ -50,7 +50,7 @@ Additional guards:
 - Repos with changed or untracked files can't be cleaned.
 - Right before anything moves, git is asked again: the folder must still be ignored and the repo still clean. Nothing from the cache or the screen is trusted.
 - Inside a folder git ignores as a whole, only `target`, `node_modules`, `__pycache__` and `.venv` are taken. Nested repos are skipped.
-- A build-named folder that is a repo or directly holds one (a clone in an ignored `build/`) is never offered, and archives keep it: its commits may exist nowhere else.
+- A build-named folder that is a repo or worktree, or holds one up to two folders down (a clone in an ignored `build/`, `pip install -e` clones in `.venv/src/`), is never offered, and archives and backups keep it: its commits may exist nowhere else.
 - Symlinks and junctions are not followed when sizing (pnpm-style `node_modules`).
 - On Windows, a folder too big for the Recycle Bin is refused and reported, not deleted. This is the behaviour of the `trash` crate, not something tested here with a real oversized folder.
 

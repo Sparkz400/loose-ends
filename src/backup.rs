@@ -128,7 +128,8 @@ fn walk(path: &Path, name: String, skip: &[String], e: &mut Entry) {
         if !tar_can_read(&file) { e.unreadable.get_or_insert(n); continue }
         if skip.contains(&n) { continue }
         let p = d.path();
-        if NESTED_JUNK.contains(&file.to_string_lossy().as_ref()) && d.file_type().is_ok_and(|t| t.is_dir()) && !p.join(".git").exists() {
+        // The same test as status(), so a clone the row counts as only here is in the backup.
+        if NESTED_JUNK.contains(&file.to_string_lossy().as_ref()) && d.file_type().is_ok_and(|t| t.is_dir()) && !crate::holds_repo(&p) {
             e.excludes.push(n);
             continue;
         }
@@ -447,6 +448,22 @@ mod tests {
             assert!(!list.contains(bad), "{bad} is in {list}");
         }
         assert!(b.skipped.iter().any(|s| s.starts_with("app/local/j ")), "{:?}", b.skipped);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// status() keeps a build-named folder that holds a clone out of the build output; so must the backup.
+    #[test]
+    fn backs_up_a_clone_inside_a_build_named_folder() {
+        let root = fixture_root("clone");
+        let (app, out) = (root.join("app"), root.join("out"));
+        repo(&app, &[("a.txt", "x"), ("local/notes.txt", "n"), ("local/node_modules/dep/only-copy.rs", "c")], "local/\n");
+        sh(&app.join("local/node_modules/dep"), &["init", "-q"]);
+        assert!(status(&app).junk.is_empty());
+        let b = backup_local_files(std::slice::from_ref(&app), &out).unwrap();
+        let list = listing(&b.archive);
+        for e in ["app/local/notes.txt", "app/local/node_modules/dep/only-copy.rs", "app/local/node_modules/dep/.git/HEAD"] {
+            assert!(list.lines().any(|l| l == e), "{e} missing from {list}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
