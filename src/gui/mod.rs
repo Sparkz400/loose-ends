@@ -6,6 +6,7 @@
 // [settings] module
 
 // [navigation] module
+pub(crate) mod navigation;
 
 // [stash] module
 
