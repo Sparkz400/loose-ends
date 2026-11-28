@@ -13,11 +13,14 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
   --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
                  Slow and needs the network. The .NET check evaluates project files, which
                  can run build logic from the repo: only use it on folders of repos you trust.
+  --backup DIR   pack the files that exist only on this disk (see --local), without build output,
+                 into DIR/loose-ends-backup-<date>.tar.gz. It holds secrets: store it safely.
 
-The window version is `loose-ends`. This tool only reads; cleaning, pushing and archiving happen in the window.";
+The window version is `loose-ends`. This tool only reads (--backup only writes its archive); cleaning, pushing and archiving happen in the window.";
 
 fn main() {
     let (mut unfinished, mut stale, mut deps, mut dupes, mut local, mut roots) = (false, None::<i64>, false, false, false, Vec::new());
+    let mut backup: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -28,6 +31,10 @@ fn main() {
             // [speed] flags
 
             // [backup] flags
+            "--backup" => match args.next() {
+                Some(d) => backup = Some(PathBuf::from(d)),
+                None => exit_usage("--backup needs a folder"),
+            },
 
             // [settings] flags
 
@@ -56,6 +63,13 @@ fn main() {
     // [speed] after scan
 
     // [backup] after scan
+    if let Some(dir) = &backup {
+        let paths: Vec<PathBuf> = repos.iter().map(|r| r.path.clone()).collect();
+        match loose_ends::backup_local_files(&paths, dir) {
+            Ok(b) => { println!("{}\n{}", b.summary(), loose_ends::BACKUP_WARNING); return; }
+            Err(e) => { eprintln!("backup failed: {e}"); std::process::exit(1); }
+        }
+    }
 
     repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(d)) && (!dupes || !r.clones.is_empty()));
     repos.sort_by(|a, b| group_key(a).cmp(&group_key(b)));
