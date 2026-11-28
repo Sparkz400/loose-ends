@@ -65,6 +65,8 @@ impl App {
             }
             // Each column in its own vertical ui: a scroll area's content takes its parent's layout.
             ui.horizontal_top(|ui| {
+                // Else the separator between the columns takes the screen's height and the dialog outgrows the window.
+                ui.set_max_height(440.0);
                 ui.vertical(|ui| egui::ScrollArea::vertical().id_salt("stash list").max_height(440.0).show(ui, |ui| {
                     ui.set_width(300.0);
                     for (i, s) in d.list.iter().enumerate() {
@@ -78,7 +80,7 @@ impl App {
                 // Only the visible lines are laid out, so a long patch stays smooth.
                 let lines: Vec<&str> = d.patch.lines().collect();
                 let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-                ui.vertical(|ui| egui::ScrollArea::both().id_salt("stash patch").max_width(720.0).max_height(440.0).auto_shrink(false)
+                ui.vertical(|ui| egui::ScrollArea::both().id_salt("stash patch").min_scrolled_width(620.0).max_width(720.0).max_height(440.0).auto_shrink(false)
                     .show_rows(ui, row_height, lines.len(), |ui, rows| {
                         for l in &lines[rows] {
                             ui.add(egui::Label::new(egui::RichText::new(*l).monospace()).extend());

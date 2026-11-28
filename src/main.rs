@@ -507,7 +507,8 @@ impl eframe::App for App {
                 });
                 ui.separator();
             }
-            ui.horizontal(|ui| {
+            // Wrapped: with the feature buttons, a long status would run off the right edge.
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Folders:");
                 ui.add(egui::TextEdit::singleline(&mut self.roots).desired_width(420.0))
                     .on_hover_text(format!("Separate several folders with {SEP}"));

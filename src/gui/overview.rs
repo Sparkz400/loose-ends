@@ -215,7 +215,7 @@ impl crate::App {
 
     pub(crate) fn overview_window(&mut self, ctx: &egui::Context) {
         let mut open = self.overview_open;
-        egui::Window::new("Disk overview").open(&mut open).default_width(760.0).vscroll(true).show(ctx, |ui| {
+        egui::Window::new("Disk overview").open(&mut open).default_width(760.0).default_height(640.0).vscroll(true).show(ctx, |ui| {
             ui.heading("Largest build output");
             ui.weak(format!("The {TOP} repos with the most, worktrees counted with their repo. Hover a bar for details."));
             bar_chart(ui, &top_groups(&self.repos, TOP));
