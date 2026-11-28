@@ -4,13 +4,16 @@
 use eframe::egui;
 use loose_ends::{
     ArchiveFile, Branch, Cleanup, DEPS_WARNING, Repo, apply_cleanup, archive, archive_blocker, clean, cleanup_candidates, fetch,
-    fmt_bytes, group_key, list_archives, outdated, push, quiet, rebuild_hint, repair_index, restore, scan, scan_each, status,
+    fmt_bytes, group_key, list_archives, outdated, push, quiet, rebuild_hint, repair_index, restore, scan, scan_each_cached, status,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Window code of individual features (dialogs, panels), one file each.
+mod gui;
 
 fn main() -> eframe::Result {
     // `loose-ends [--remind GB] [PATHS...]`; --remind is what the weekly task runs.
@@ -20,7 +23,12 @@ fn main() -> eframe::Result {
     while let Some(a) = args.next() {
         if a == "--remind" {
             remind = args.next().and_then(|g| g.parse::<u64>().ok());
-        } else if !a.starts_with('-') {
+        }
+        // [backup] main args
+
+        // [settings] main args
+
+        else if !a.starts_with('-') {
             // Other options (e.g. an old `--list`) are ignored rather than scanned as a folder; the table is loose-ends-cli.
             roots.push(PathBuf::from(a));
         }
@@ -32,10 +40,10 @@ fn main() -> eframe::Result {
         }
         remind = Some(total);
     }
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1250.0, 720.0]).with_app_id("loose-ends"),
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default().with_inner_size([1250.0, 720.0]).with_app_id("loose-ends");
+    // [icon] window icon
+
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("loose-ends", options, Box::new(move |cc| Ok(Box::new(App::new(cc, roots, remind)))))
 }
 
@@ -64,6 +72,20 @@ enum Msg {
     Outdated(PathBuf, String),
     Archived(PathBuf, Result<PathBuf, String>),
     Restored(Result<PathBuf, String>),
+    // [speed] messages
+
+    // [backup] messages
+
+    // [settings] messages
+
+    // [navigation] messages
+
+    // [stash] messages
+
+    // [remotes] messages
+
+    // [overview] messages
+
 }
 
 #[derive(PartialEq, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -119,6 +141,20 @@ struct App {
     remind_gb: u32,
     reminder_on: bool,
     archive_dir: String,
+    // [speed] fields
+
+    // [backup] fields
+
+    // [settings] fields
+
+    // [navigation] fields
+
+    // [stash] fields
+
+    // [remotes] fields
+
+    // [overview] fields
+
 }
 
 const SEP: &str = if cfg!(windows) { ";" } else { ":" };
@@ -144,7 +180,26 @@ impl App {
             only_unfinished: false, only_junk: false, only_clones: false,
             cleaning: vec![], pushing: None, tidying: None, restoring: None, archiving: None,
             deps: HashMap::new(), status: String::new(), remind_total, reminder_on: reminder_exists(),
+            // [speed] field init
+
+            // [backup] field init
+
+            // [settings] field init
+
+            // [navigation] field init
+
+            // [stash] field init
+
+            // [remotes] field init
+
+            // [overview] field init
+
         };
+        // [settings] after load
+
+        // [overview] after load
+
+
         app.start_scan();
         app
     }
@@ -161,9 +216,10 @@ impl App {
 
     fn start_scan(&mut self) {
         let roots = self.root_paths();
+        let previous = self.repos.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let found = scan_each(&roots, |r| { let _ = tx.send(Msg::Row(r)); });
+            let found = scan_each_cached(&roots, &previous, |r| { let _ = tx.send(Msg::Row(r)); });
             let _ = tx.send(Msg::ScanDone(found));
         });
         self.scanning = true;
@@ -174,6 +230,8 @@ impl App {
     fn upsert(&mut self, rows: Vec<Repo>) {
         for fresh in rows {
             match self.repos.iter_mut().find(|r| r.path == fresh.path) {
+                // [remotes] carry over fields from the old row
+
                 Some(r) => *r = fresh,
                 None => self.repos.push(fresh),
             }
@@ -200,6 +258,11 @@ impl App {
                     self.scanning = false;
                     self.scanned_at = now();
                     self.status = format!("{} repos", self.repos.len());
+                    // [speed] after scan
+
+                    // [overview] after scan
+
+
                 }
                 Msg::Updated(rows, errors, done) => {
                     self.busy = None;
@@ -232,6 +295,20 @@ impl App {
                         Err(e) => self.status = e,
                     }
                 }
+// [speed] message handling
+
+                // [backup] message handling
+
+                // [settings] message handling
+
+                // [navigation] message handling
+
+                // [stash] message handling
+
+                // [remotes] message handling
+
+                // [overview] message handling
+
                 Msg::Restored(res) => {
                     self.busy = None;
                     match res {
@@ -330,6 +407,20 @@ impl eframe::App for App {
         eframe::set_value(storage, "sort", &self.sort);
         eframe::set_value(storage, "remind_gb", &self.remind_gb);
         eframe::set_value(storage, "archive_dir", &self.archive_dir);
+        // [speed] save
+
+        // [backup] save
+
+        // [settings] save
+
+        // [navigation] save
+
+        // [stash] save
+
+        // [remotes] save
+
+        // [overview] save
+
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -358,6 +449,15 @@ impl eframe::App for App {
                 if ui.add_enabled(idle && !fetchable.is_empty(), egui::Button::new("Fetch all"))
                     .on_hover_text("git fetch --all --prune in every repo, so 'behind' and 'not pushed' match the remotes. Uses the network.")
                     .clicked() { self.fetch_rows(fetchable); }
+                // [backup] toolbar buttons
+
+                // [settings] toolbar buttons
+
+                // [remotes] toolbar buttons
+
+                // [overview] toolbar buttons
+
+
                 if self.scanning {
                     ui.spinner();
                     let old = self.repos.len().saturating_sub(self.fresh.len());
@@ -376,6 +476,11 @@ impl eframe::App for App {
                 ui.checkbox(&mut self.only_unfinished, "Only unfinished");
                 ui.checkbox(&mut self.only_junk, "Only with junk");
                 ui.checkbox(&mut self.only_clones, "Only duplicate clones");
+                // [navigation] filter row
+
+                // [remotes] filter row
+
+
                 ui.separator();
                 ui.label("Sort:");
                 ui.radio_value(&mut self.sort, Sort::Junk, "junk size");
@@ -480,6 +585,13 @@ impl eframe::App for App {
                             ui.add_enabled_ui(ready, |ui| {
                                 ui.menu_button("More", |ui| {
                                     let main = r.main_repo.is_none();
+                                    // [backup] row menu items
+
+                                    // [stash] row menu items
+
+                                    // [remotes] row menu items
+
+
                                     if ui.add_enabled(main && r.remotes > 0, egui::Button::new("Fetch"))
                                         .on_hover_text("git fetch --all --prune. Uses the network.").clicked() {
                                         action = Some((Action::Fetch, r.path.clone())); ui.close();
@@ -543,6 +655,9 @@ impl eframe::App for App {
                     self.restoring = Some(RestoreDialog { files });
                 }
             });
+            // [backup] bottom rows
+
+
             ui.horizontal(|ui| {
                 ui.label("Weekly reminder (Mondays 10:00) when build output exceeds");
                 ui.add(egui::DragValue::new(&mut self.remind_gb).range(1..=10_000).suffix(" GB"));
@@ -569,6 +684,20 @@ impl eframe::App for App {
         self.archive_dialog(ui.ctx());
         self.tidy_dialog(ui.ctx());
         self.restore_dialog(ui.ctx());
+        // [speed] dialogs and windows
+
+        // [backup] dialogs and windows
+
+        // [settings] dialogs and windows
+
+        // [navigation] dialogs and windows
+
+        // [stash] dialogs and windows
+
+        // [remotes] dialogs and windows
+
+        // [overview] dialogs and windows
+
     }
 }
 

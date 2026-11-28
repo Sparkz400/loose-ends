@@ -25,6 +25,16 @@ fn main() {
             "--outdated" => deps = true,
             "--duplicates" => dupes = true,
             "--local" => local = true,
+            // [speed] flags
+
+            // [backup] flags
+
+            // [settings] flags
+
+            // [stash] flags
+
+            // [remotes] flags
+
             "--stale" => match args.next().and_then(|d| d.parse().ok()) {
                 Some(d) => stale = Some(d),
                 None => exit_usage("--stale needs a number of days"),
@@ -38,7 +48,15 @@ fn main() {
         roots.push(".".into());
     }
 
+    // [speed] before scan
+
+    // [settings] before scan
+
     let mut repos = scan(&roots);
+    // [speed] after scan
+
+    // [backup] after scan
+
     repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(d)) && (!dupes || !r.clones.is_empty()));
     repos.sort_by(|a, b| group_key(a).cmp(&group_key(b)));
     println!("{:<30} {:<20} {:<40} {:>10} {:>11}", "REPO", "BRANCH", "STATE", "JUNK", "LAST COMMIT");
@@ -53,6 +71,10 @@ fn main() {
                 println!("    only here: {}  {}", f.path.strip_prefix(&r.path).unwrap_or(&f.path).display(), fmt_bytes(f.size));
             }
         }
+// [stash] per repo output
+
+        // [remotes] per repo output
+
         if deps {
             for (eco, res) in outdated(&r.path) {
                 println!("    {eco}: {}", res.unwrap_or_else(|e| format!("could not check: {e}")));
