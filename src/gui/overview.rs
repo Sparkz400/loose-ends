@@ -55,6 +55,7 @@ pub(crate) fn snapshot(repos: &[Repo], at: i64) -> Snapshot {
 /// At most one point per hour (a newer scan replaces it, as does one after the clock went back), and at most `MAX_HISTORY` points.
 pub(crate) fn push_history(h: &mut Vec<Snapshot>, s: Snapshot) {
     match h.last_mut() {
+        // shortcut: after the clock went back the replaced point can sit before older ones and the line runs backwards, sort or drop future points if users report it.
         Some(last) if s.at - last.at < 3600 => *last = s,
         _ => h.push(s),
     }
@@ -81,6 +82,7 @@ pub(crate) fn day_ticks(t0: i64, t1: i64) -> Vec<i64> {
     (0..=days / step).map(|k| t1 - k * step * DAY).collect()
 }
 
+// shortcut: the time axis and hover show ages relative to now, not dates (the lib's date helper is private), show dates once the lib exposes one.
 fn ago(secs: i64) -> String {
     let s = secs.max(0);
     if s < 3600 { format!("{} min ago", s / 60) } else if s < 2 * DAY { format!("{} h ago", s / 3600) } else { format!("{} d ago", s / DAY) }
