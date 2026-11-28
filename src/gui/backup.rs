@@ -74,7 +74,8 @@ Packs them into one .tar.gz, without build output, then reads it back to check i
                         };
                     }
                 } else {
-                    let mut line = backup_cron_line(&std::env::current_exe().unwrap_or_default(), &dir, &roots);
+                    let config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+                    let mut line = backup_cron_line(&std::env::current_exe().unwrap_or_default(), &dir, &roots, config_home.as_deref());
                     ui.label("add to `crontab -e`:");
                     ui.add(egui::TextEdit::singleline(&mut line).desired_width(400.0));
                 }

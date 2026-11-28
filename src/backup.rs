@@ -98,9 +98,12 @@ struct Entry {
     names: Vec<String>,
     /// Build output found inside, for tar to leave out.
     excludes: Vec<String>,
-    /// Symlinks and junctions inside, also left out: Windows' tar follows a junction out of the repo.
-    links: Vec<String>,
-    /// A name inside that tar cannot read.
+    /// Also left out, and reported with why: symlinks and junctions (Windows' tar follows a junction out of the
+    /// repo) and sockets (GNU tar skips them, so the read-back check would miss them).
+    left_out: Vec<(String, &'static str)>,
+    /// Why tar cannot pack this entry: something inside it cannot be read, or has a name Windows' tar cannot
+    /// read. tar would fail and so stop the backup of every repo; an exclude does not help, since Windows'
+    /// tar still stats what it excludes.
     unreadable: Option<String>,
     files: usize,
     bytes: u64,
@@ -112,20 +115,28 @@ struct Entry {
 // shortcut: inside such a nested repo only those names count (its .NET bin/obj are backed up), and one it
 // tracks is left out too; read nested repos with status() if that matters.
 fn walk(path: &Path, name: String, skip: &[String], e: &mut Entry) {
-    let m = fs::symlink_metadata(path);
-    if m.as_ref().is_ok_and(|m| m.file_type().is_symlink()) {
-        e.links.push(name);
-        return;
+    // Another user's files (a Docker volume, a root-owned key) or a locked one.
+    let unreadable = |e: &mut Entry, name: String| { e.unreadable.get_or_insert(format!("{name} cannot be read")); };
+    let Ok(m) = fs::symlink_metadata(path) else { return unreadable(e, name) };
+    if m.file_type().is_symlink() {
+        return e.left_out.push((name, "a link; what it points to is not backed up"));
     }
-    if !m.as_ref().is_ok_and(|m| m.is_dir()) {
+    #[cfg(unix)]
+    if std::os::unix::fs::FileTypeExt::is_socket(&m.file_type()) {
+        return e.left_out.push((name, "a socket"));
+    }
+    if !m.is_dir() {
+        // Only regular files are opened: opening a named pipe waits for a writer.
+        if m.is_file() && fs::File::open(path).is_err() { return unreadable(e, name) }
         e.names.push(name);
-        (e.files, e.bytes) = (e.files + 1, e.bytes + m.map_or(0, |m| m.len()));
+        (e.files, e.bytes) = (e.files + 1, e.bytes + m.len());
         return;
     }
-    for d in fs::read_dir(path).into_iter().flatten().flatten() {
+    let Ok(rd) = fs::read_dir(path) else { return unreadable(e, name) };
+    for d in rd.flatten() {
         let file = d.file_name();
         let n = format!("{name}/{}", file.to_string_lossy());
-        if !tar_can_read(&file) { e.unreadable.get_or_insert(n); continue }
+        if !tar_can_read(&file) { e.unreadable.get_or_insert(format!("Windows' tar cannot read the name {n}")); continue }
         if skip.contains(&n) { continue }
         let p = d.path();
         // The same test as status(), so a clone the row counts as only here is in the backup.
@@ -205,18 +216,17 @@ pub fn backup_local_files(repos: &[PathBuf], dir: &Path) -> Result<Backup, Strin
             let junk: Vec<String> = r.junk.iter().filter(|j| j.path.starts_with(&f.path)).map(|j| name(&j.path)).collect();
             let mut e = Entry::default();
             walk(&f.path, n.clone(), &junk, &mut e);
-            let excl: Vec<String> = junk.into_iter().chain(e.excludes).chain(e.links.iter().cloned()).collect();
+            let excl: Vec<String> = junk.into_iter().chain(e.excludes).chain(e.left_out.iter().map(|l| l.0.clone())).collect();
             if let Some(bad) = std::iter::once(&n).chain(&excl).find(|s| !safe(s)) {
                 skipped.push(format!("{n} (tar would misread the name {bad})"));
                 continue;
             }
-            // One such name would make tar crash and so stop the backup of every repo.
-            if let Some(bad) = e.unreadable {
-                skipped.push(format!("{n} (Windows' tar cannot read the name {bad})"));
+            if let Some(why) = e.unreadable {
+                skipped.push(format!("{n} (all of it: {why})"));
                 continue;
             }
-            skipped.extend(e.links.iter().map(|l| format!("{l} (a link; what it points to is not backed up)")));
-            if e.names.is_empty() { continue } // the entry itself is a link
+            skipped.extend(e.left_out.iter().map(|(l, why)| format!("{l} ({why})")));
+            if e.names.is_empty() { continue } // the entry itself is left out
             (files, bytes) = (files + e.files, bytes + e.bytes);
             expected.extend(e.names);
             names.push(n);
@@ -275,7 +285,8 @@ pub fn backup_local_files(repos: &[PathBuf], dir: &Path) -> Result<Backup, Strin
         cmd.arg("-X").arg(file(&lists[1])).arg("-T").arg(file(&lists[0]));
     } else {
         for e in &excludes { cmd.args(["--exclude", e]); }
-        // shortcut: names go on the command line (Linux allows about 2 MB); use a list file if a repo has a hundred thousand ignored files.
+        // shortcut: names go on the command line, which Linux caps at about 2 MB with the pointers, so roughly 30,000 ignored
+        // files; a -T list would lift that, but GNU tar splits its `-C dir` lines at spaces and unquotes backslashes.
         for (parent, names) in &groups { cmd.arg("-C").arg(parent).args(names); }
     }
     let res = run(&mut cmd, 3600);
@@ -300,10 +311,12 @@ pub fn backup_local_files(repos: &[PathBuf], dir: &Path) -> Result<Backup, Strin
 
 /// What the weekly task runs (`loose-ends --backup DIR ROOTS...`): back up every repo below `roots`.
 /// There is no window, so problems go to `<dir>/last-backup-error.txt`, which a clean run removes.
-pub fn scheduled_backup(dir: &Path, roots: &[PathBuf]) -> Result<Backup, String> {
+/// `settings_error`: why the settings file was not used ([`crate::Config::load`]), reported the same way.
+pub fn scheduled_backup(dir: &Path, roots: &[PathBuf], settings_error: Option<&str>) -> Result<Backup, String> {
     let res = backup_local_files(&find_repos(roots), dir);
     let file = dir.join("last-backup-error.txt");
     let err = match &res { Ok(b) => b.skipped.join("\n"), Err(e) => e.clone() };
+    let err = settings_error.into_iter().chain([err.as_str()]).filter(|e| !e.is_empty()).collect::<Vec<_>>().join("\n");
     if err.is_empty() {
         let _ = fs::remove_file(&file);
     } else {
@@ -327,12 +340,15 @@ pub fn windows_backup_args(exe: &Path, dir: &Path, roots: &[PathBuf]) -> Result<
     Ok(["/Create", "/F", "/SC", "WEEKLY", "/D", "MON", "/ST", "10:05", "/TN", BACKUP_TASK, "/TR", &tr].map(String::from).to_vec())
 }
 
-/// A crontab line for Linux. No DISPLAY: the backup opens no window.
-pub fn backup_cron_line(exe: &Path, dir: &Path, roots: &[PathBuf]) -> String {
+/// A crontab line for Linux. No DISPLAY: the backup opens no window. `config_home` is the window's
+/// `XDG_CONFIG_HOME`, which cron does not set: without it the weekly run would read other settings.
+pub fn backup_cron_line(exe: &Path, dir: &Path, roots: &[PathBuf], config_home: Option<&Path>) -> String {
     // Single quotes for the shell; cron itself would turn a bare % into a newline.
     let q = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''").replace('%', r"\%"));
+    // Like Config::path, which ignores a relative one.
+    let env = config_home.filter(|c| c.has_root()).map(|c| format!("XDG_CONFIG_HOME={} ", q(c))).unwrap_or_default();
     let args = [q(exe), "--backup".into(), q(dir)].into_iter().chain(roots.iter().map(|r| q(r))).collect::<Vec<_>>();
-    format!("5 10 * * 1 {}", args.join(" "))
+    format!("5 10 * * 1 {env}{}", args.join(" "))
 }
 
 #[cfg(test)]
@@ -407,9 +423,12 @@ mod tests {
         // The weekly run: problems go to a file, a clean run removes it.
         let weekly = root.join("weekly");
         let err_file = weekly.join("last-backup-error.txt");
-        assert!(scheduled_backup(&weekly, &[root.join("out")]).unwrap_err().contains("nothing to back up"));
+        assert!(scheduled_backup(&weekly, &[root.join("out")], None).unwrap_err().contains("nothing to back up"));
         assert!(fs::read_to_string(&err_file).unwrap().contains("nothing to back up"));
-        let w = scheduled_backup(&weekly, &[root.join("two")]).unwrap();
+        // A broken settings file falls back to the defaults; nobody sees this run, so the file says why.
+        scheduled_backup(&weekly, &[root.join("two")], Some("Settings in x not used")).unwrap();
+        assert_eq!(fs::read_to_string(&err_file).unwrap(), "Settings in x not used");
+        let w = scheduled_backup(&weekly, &[root.join("two")], None).unwrap();
         assert!(w.archive.starts_with(std::path::absolute(&weekly).unwrap()) && !err_file.exists());
         let _ = fs::remove_dir_all(&root);
     }
@@ -448,6 +467,54 @@ mod tests {
             assert!(!list.contains(bad), "{bad} is in {list}");
         }
         assert!(b.skipped.iter().any(|s| s.starts_with("app/local/j ")), "{:?}", b.skipped);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A Docker volume owned by another user, a root-owned key: tar fails on what it cannot read, which stopped
+    /// the backup of every repo, every week. Now the included folder or file holding it is left out, and reported.
+    #[test]
+    fn what_cannot_be_read_is_left_out_not_the_whole_backup() {
+        let root = fixture_root("denied");
+        let (app, other, out) = (root.join("app"), root.join("other"), root.join("out"));
+        repo(&app, &[("a.txt", "x"), ("volumes/uploads/a.png", "p"), ("volumes/db/pgfile", "d"), ("key.pem", "k"), ("local/n.txt", "n")],
+            "volumes/\nkey.pem\nlocal/\n");
+        repo(&other, &[("b.txt", "x"), (".env", "S=1")], ".env\n");
+        let denied = [app.join("volumes/db"), app.join("key.pem")];
+        let deny = |on: bool| for p in &denied {
+            #[cfg(windows)]
+            assert!(Command::new("icacls").arg(p).args(if on { ["/deny", "*S-1-1-0:(R)"] } else { ["/remove:d", "*S-1-1-0"] }).output().unwrap().status.success());
+            #[cfg(unix)]
+            fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(if on { 0 } else { 0o755 })).unwrap();
+        };
+        deny(true);
+        // Root reads everything: then there is nothing to test.
+        if fs::read_dir(&denied[0]).is_err() {
+            let b = backup_local_files(&[app.clone(), other.clone()], &out);
+            deny(false);
+            let b = b.unwrap();
+            let list = listing(&b.archive);
+            assert!(list.lines().any(|l| l == "app/local/n.txt") && list.lines().any(|l| l == "other/.env"), "{list}");
+            assert!(!list.contains("volumes") && !list.contains("key.pem"), "{list}");
+            for s in ["app/volumes (all of it: app/volumes/db cannot be read)", "app/key.pem (all of it: app/key.pem cannot be read)"] {
+                assert!(b.skipped.iter().any(|x| x == s), "{:?}", b.skipped);
+            }
+        }
+        deny(false);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// GNU tar skips a socket (a dev database's, in an ignored folder) with a warning, so the read-back check
+    /// found it missing and threw away the whole backup.
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_is_left_out() {
+        let root = fixture_root("sock");
+        let (app, out) = (root.join("app"), root.join("out"));
+        repo(&app, &[("a.txt", "x"), (".pgdata/PG_VERSION", "17")], ".pgdata/\n");
+        let _listener = std::os::unix::net::UnixListener::bind(app.join(".pgdata/.s.PGSQL.5432")).unwrap();
+        let b = backup_local_files(std::slice::from_ref(&app), &out).unwrap();
+        assert!(listing(&b.archive).lines().any(|l| l == "app/.pgdata/PG_VERSION"));
+        assert!(b.skipped.iter().any(|s| s.starts_with("app/.pgdata/.s.PGSQL.5432 (a socket")), "{:?}", b.skipped);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -537,7 +604,9 @@ mod tests {
         assert_eq!(a.last().unwrap(), r#""C:\Tools\loose-ends.exe" --backup "E:\\" "D:\Dev""#);
         assert!(a.iter().any(|x| x == "10:05") && a.iter().any(|x| x == BACKUP_TASK));
         assert!(windows_backup_args(Path::new(&"x".repeat(250)), Path::new("b"), &[]).is_err());
-        assert_eq!(backup_cron_line(Path::new("/opt/le"), Path::new("/b"), &[PathBuf::from("/home/u/it's 100%")]),
-            r"5 10 * * 1 '/opt/le' --backup '/b' '/home/u/it'\''s 100\%'");
+        let cron = |config_home: Option<&str>| backup_cron_line(Path::new("/opt/le"), Path::new("/b"), &[PathBuf::from("/home/u/it's 100%")], config_home.map(Path::new));
+        assert_eq!(cron(None), r"5 10 * * 1 '/opt/le' --backup '/b' '/home/u/it'\''s 100\%'");
+        assert_eq!(cron(Some("rel")), cron(None));
+        assert_eq!(cron(Some("/home/u/my dots")), r"5 10 * * 1 XDG_CONFIG_HOME='/home/u/my dots' '/opt/le' --backup '/b' '/home/u/it'\''s 100\%'");
     }
 }
