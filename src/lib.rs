@@ -17,6 +17,8 @@ pub use config::{Config, config, set_config};
 // [stash] modules
 
 // [remotes] modules
+mod remotes;
+pub use remotes::{RemoteHealth, check_all_remotes, keeps_remote_health};
 
 // [settings] modules
 
@@ -74,6 +76,10 @@ pub struct Repo {
     // [stash] fields
 
     // [remotes] fields
+    /// Result of the last remote check, per remote name. Empty until the user asks (it needs the network).
+    pub remote_health: Vec<(String, RemoteHealth)>,
+    /// When that check ran, in seconds since 1970.
+    pub remotes_checked_at: Option<i64>,
 
 }
 
@@ -88,6 +94,7 @@ impl Repo {
     /// Work that exists only on this machine.
     pub fn local_only(&self) -> bool {
         self.stashes > 0 || (self.unpushed > 0 && self.remotes > 0) || (self.remotes == 0 && self.last_commit.is_some() && self.main_repo.is_none())
+            || self.remote_gone()
     }
     pub fn unfinished(&self) -> bool {
         self.dirty() || self.local_only()
@@ -119,6 +126,7 @@ impl Repo {
         if self.stashes > 0 { s.push(format!("{} stash", self.stashes)); }
         if !self.clones.is_empty() { s.push(format!("{} other clone(s)", self.clones.len())); }
         // [remotes] state text
+        s.extend(self.remote_health.iter().filter_map(|(n, h)| h.problem().map(|(what, _)| format!("remote '{n}' {what}"))));
 
         if s.is_empty() { "clean".into() } else { s.join(", ") }
     }
@@ -669,6 +677,8 @@ pub fn archive_blocker(r: &Repo) -> Option<&'static str> {
     if r.dirty() { return Some("has changed or untracked files") }
     if r.stashes > 0 { return Some("has stashes") }
     if r.remotes == 0 { return Some("has no remote") }
+    // shortcut: archive_to re-checks with a fresh status, which has no remote health, so only a checked row blocks; check the remotes in archive_to if archiving gets an entry point without that row.
+    if r.remote_gone() { return Some("a remote no longer exists, so commits that look pushed may be gone") }
     if r.unpushed > 0 { return Some("has commits that are on no remote") }
     if r.last_commit.is_none() { return Some("has no commits") }
     None
