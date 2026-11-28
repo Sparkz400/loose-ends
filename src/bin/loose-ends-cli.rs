@@ -1,0 +1,59 @@
+use loose_ends::{Repo, fmt_bytes, group_key, outdated, scan};
+use std::path::PathBuf;
+
+const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build junk across your repos
+
+  loose-ends-cli [--unfinished] [--stale DAYS] [--outdated] [PATHS...]   (default path: current folder)
+
+  --unfinished   only repos with changes, untracked files, unpushed commits or stashes
+  --stale DAYS   only repos with nothing unfinished and no commit for DAYS days
+  --outdated     also check Cargo, npm and .NET dependencies (slow, needs the network;
+                 .NET restores packages, which writes obj/)
+
+The window version is `loose-ends`. This tool only reads; cleaning and pushing happen in the window.";
+
+fn main() {
+    let (mut unfinished, mut stale, mut deps, mut roots) = (false, None::<i64>, false, Vec::new());
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--unfinished" => unfinished = true,
+            "--outdated" => deps = true,
+            "--stale" => match args.next().and_then(|d| d.parse().ok()) {
+                Some(d) => stale = Some(d),
+                None => exit_usage("--stale needs a number of days"),
+            },
+            "-h" | "--help" => exit_usage(""),
+            s if s.starts_with('-') => exit_usage(&format!("unknown option {s}")),
+            _ => roots.push(PathBuf::from(a)),
+        }
+    }
+    if roots.is_empty() {
+        roots.push(".".into());
+    }
+
+    let mut repos = scan(&roots);
+    repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(d)));
+    repos.sort_by(|a, b| group_key(a).cmp(&group_key(b)));
+    println!("{:<30} {:<20} {:<40} {:>10} {:>11}", "REPO", "BRANCH", "STATE", "JUNK", "LAST COMMIT");
+    for r in &repos {
+        let name = if r.main_repo.is_some() { format!("  └ {}", r.name()) } else { r.name() };
+        println!("{:<30} {:<20} {:<40} {:>10} {:>11}", name, r.branch, r.state(), fmt_bytes(r.junk_bytes()), r.idle_text());
+        if deps {
+            for (eco, res) in outdated(&r.path) {
+                println!("    {eco}: {}", res.unwrap_or_else(|e| format!("could not check: {e}")));
+            }
+        }
+    }
+    let total: u64 = repos.iter().map(Repo::junk_bytes).sum();
+    println!("\n{} repos, {} reclaimable", repos.len(), fmt_bytes(total));
+}
+
+fn exit_usage(err: &str) -> ! {
+    if err.is_empty() {
+        println!("{USAGE}");
+        std::process::exit(0);
+    }
+    eprintln!("{err}\n\n{USAGE}");
+    std::process::exit(2);
+}
