@@ -43,7 +43,7 @@ fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bo
         // show in this repo's status. Telling an untracked clone apart needs the index, so its changes just cost a re-read.
         // Its build folders are not in `build`, and its status is never read: only names that are build output everywhere
         // are left out there (its tracked bin/ counts, so a .NET rebuild in it costs a re-read).
-        (own, nested) = (git_state(dir, cfg), true);
+        (own, nested) = (git_state(dir, cfg, depth), true);
     }
     // In parallel: a serial walk took 13 s on a repo with 300k files.
     entries.par_iter().map(|e| {
@@ -70,7 +70,8 @@ fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bo
 }
 
 /// What git keeps about a worktree's state: HEAD, index, refs, stashes, config, excludes.
-fn git_state(dir: &Path, cfg: &Config) -> u64 {
+/// `depth` continues the walk's count: a `.git` file can point back at a folder the walk is already in.
+fn git_state(dir: &Path, cfg: &Config, depth: u32) -> u64 {
     let dot = dir.join(".git");
     // In a linked worktree or submodule `.git` is a file naming the git dir, which shares refs and config via `commondir`.
     let link = fs::read_to_string(&dot).ok();
@@ -80,8 +81,8 @@ fn git_state(dir: &Path, cfg: &Config) -> u64 {
     let own = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD", "reftable/tables.list", "config.worktree"].map(|f| stamp(&git_dir.join(f)));
     // Dropping an older stash only rewrites its log, so that counts too.
     let shared = ["packed-refs", "config", "refs/stash", "logs/refs/stash", "info/exclude", "reftable/tables.list"].map(|f| stamp(&common.join(f)));
-    // Nothing is left out of refs/: a branch may well be called `build`. A fresh depth: refs/ cannot hold a nested repo.
-    hash((link, own, shared, tree(&common.join("refs"), 0, cfg, Some(&[]), false)))
+    // Nothing is left out of refs/: a branch may well be called `build`.
+    hash((link, own, shared, tree(&common.join("refs"), depth + 1, cfg, Some(&[]), false)))
 }
 
 /// Hash of everything `status` depends on, never 0. `build`: the build folders git reported last
@@ -93,7 +94,7 @@ pub(crate) fn fingerprint_with(path: &Path, cfg: &Config, build: Option<&[Junk]>
     let global = home.map(|h| [".gitconfig", ".config/git/config", ".config/git/ignore"].map(|f| stamp(&h.join(f))));
     // shortcut: change is seen through modified times and sizes; an edit that keeps both (within the clock's resolution
     // on FAT drives, or a file still held open on NTFS) shows once anything else in the repo changes.
-    hash((env!("CARGO_PKG_VERSION"), &cfg.extra_junk, global, git_state(path, cfg), tree(path, 0, cfg, build, false))).max(1)
+    hash((env!("CARGO_PKG_VERSION"), &cfg.extra_junk, global, git_state(path, cfg, 0), tree(path, 0, cfg, build, false))).max(1)
 }
 
 /// The row for `path`: the one from `previous` if its fingerprint is unchanged, else a fresh [`status`].
@@ -301,6 +302,19 @@ mod tests {
             fs::remove_file(leaf.join("f")).unwrap();
             for p in leaf.ancestors().take_while(|p| p.starts_with(&top)) { fs::remove_dir(p).unwrap(); }
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// `.git` files that point back at a folder the walk is in (an unpacked archive can hold them; a clone cannot).
+    #[test]
+    fn git_files_that_loop_never_overflow() {
+        let d = fixture("loop");
+        fs::create_dir_all(d.join("a")).unwrap();
+        fs::create_dir_all(d.join("evil").join("refs").join("x")).unwrap();
+        fs::write(d.join("a").join(".git"), "gitdir: ../evil\n").unwrap();
+        fs::write(d.join("evil").join("refs").join("x").join(".git"), "gitdir: ../..\n").unwrap();
+        let cfg = Config::default();
+        assert_ne!(fingerprint_with(&d, &cfg, Some(&[])), fingerprint_with(&d, &cfg, Some(&[])), "never reused");
         let _ = fs::remove_dir_all(&d);
     }
 
