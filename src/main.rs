@@ -154,6 +154,9 @@ struct App {
     // [remotes] fields
 
     // [overview] fields
+    overview_open: bool,
+    /// Totals after each scan, oldest first, for the "Disk overview" line chart.
+    overview_history: Vec<gui::overview::Snapshot>,
 
 }
 
@@ -193,6 +196,8 @@ impl App {
             // [remotes] field init
 
             // [overview] field init
+            overview_open: false,
+            overview_history: storage.and_then(|s| eframe::get_value(s, "overview_history")).unwrap_or_default(),
 
         };
         // [settings] after load
@@ -261,6 +266,7 @@ impl App {
                     // [speed] after scan
 
                     // [overview] after scan
+                    self.record_overview();
 
 
                 }
@@ -420,6 +426,7 @@ impl eframe::App for App {
         // [remotes] save
 
         // [overview] save
+        eframe::set_value(storage, "overview_history", &self.overview_history);
 
     }
 
@@ -456,6 +463,9 @@ impl eframe::App for App {
                 // [remotes] toolbar buttons
 
                 // [overview] toolbar buttons
+                if ui.button("Overview…").on_hover_text("Which repos hold the build output, and how the total changed over time").clicked() {
+                    self.overview_open = true;
+                }
 
 
                 if self.scanning {
@@ -697,6 +707,7 @@ impl eframe::App for App {
         // [remotes] dialogs and windows
 
         // [overview] dialogs and windows
+        self.overview_window(ui.ctx());
 
     }
 }
