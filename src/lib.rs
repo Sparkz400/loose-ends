@@ -11,6 +11,7 @@ pub use config::{Config, config, set_config};
 
 // ---- feature modules: each feature declares its own module under its marker ----
 // [speed] modules
+mod speed;
 
 // [backup] modules
 
@@ -70,6 +71,11 @@ pub struct Repo {
     pub local_files: Vec<Junk>,
     pub error: Option<String>,
     // [speed] fields
+    /// Hash of what `status` depends on, taken right before it ran (0: unknown). See `fingerprint_with`.
+    pub fingerprint: u64,
+    /// The last scan kept this row because its fingerprint was unchanged. Not saved.
+    #[serde(skip)]
+    pub reused: bool,
 
     // [stash] fields
 
@@ -360,16 +366,7 @@ pub fn status(path: &Path) -> Repo {
     };
     r.path = path.to_path_buf();
     r.main_repo = main_repo_of(path);
-    // Fails on a repo with no commits yet, which leaves last_commit empty.
-    r.last_commit = git(path, &["log", "-1", "--format=%ct"]).ok().and_then(|s| s.trim().parse().ok());
-    if let Ok(out) = git(path, &["remote", "-v"]) {
-        let (n, url) = parse_remotes(&out);
-        (r.remotes, r.origin) = (n, url.map(|u| normalize_url(&u)));
-    }
-    if r.remotes > 0 {
-        r.unpushed = git(path, &["rev-list", "--count", "--branches", "--not", "--remotes"])
-            .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    }
+    (r.last_commit, r.remotes, r.origin, r.unpushed) = speed::history(path);
     r
 }
 
@@ -392,9 +389,9 @@ pub fn scan_each(roots: &[PathBuf], on_repo: impl Fn(Repo) + Sync + Send) -> Vec
 /// did not change. Rows from here are for display only: every action re-checks git first.
 pub fn scan_each_cached(roots: &[PathBuf], previous: &[Repo], on_repo: impl Fn(Repo) + Sync + Send) -> Vec<PathBuf> {
     let _ = previous; // [speed] reuse unchanged rows
-
     let paths = find_repos(roots);
-    paths.par_iter().for_each(|p| on_repo(status(p)));
+    let cfg = config();
+    paths.par_iter().for_each(|p| on_repo(speed::status_cached(p, previous, &paths, &cfg)));
     paths
 }
 
