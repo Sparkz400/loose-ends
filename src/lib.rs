@@ -18,7 +18,7 @@ pub use config::{Config, config, set_config};
 
 // [remotes] modules
 mod remotes;
-pub use remotes::{RemoteHealth, check_all_remotes, keeps_remote_health};
+pub use remotes::{RemoteHealth, carry_remote_health, check_all_remotes};
 
 // [settings] modules
 
@@ -677,7 +677,7 @@ pub fn archive_blocker(r: &Repo) -> Option<&'static str> {
     if r.dirty() { return Some("has changed or untracked files") }
     if r.stashes > 0 { return Some("has stashes") }
     if r.remotes == 0 { return Some("has no remote") }
-    // shortcut: archive_to re-checks with a fresh status, which has no remote health, so only a checked row blocks; check the remotes in archive_to if archiving gets an entry point without that row.
+    // shortcut: remote health comes only from the user's last check (`archive` gets it from the row), so a repo never checked archives as before; run check_remotes when Archive is confirmed if that matters.
     if r.remote_gone() { return Some("a remote no longer exists, so commits that look pushed may be gone") }
     if r.unpushed > 0 { return Some("has commits that are on no remote") }
     if r.last_commit.is_none() { return Some("has no commits") }
@@ -926,7 +926,12 @@ pub fn apply_cleanup(path: &Path, branches: &[String], worktrees: &[PathBuf]) ->
 }
 
 /// [`archive_to`], then move the repo folder to the trash. The archive stays if the move fails.
-pub fn archive(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+/// `last_check` is the window row's remote health: asking the remotes again would need the network,
+/// and the old answer can only add a refusal, never lift one.
+pub fn archive(path: &Path, dir: &Path, last_check: &[(String, RemoteHealth)]) -> Result<PathBuf, String> {
+    if let Some((n, _)) = last_check.iter().find(|h| matches!(h.1, RemoteHealth::NotFound(_))) {
+        return Err(format!("not archived: remote '{n}' no longer exists, so commits that look pushed may be gone"))
+    }
     let out = archive_to(path, dir)?;
     trash::delete(path).map_err(|e| format!("archived to {}, but the repo folder was not moved to the trash \
 (too big for the Recycle Bin, or in use; Clean it first or close programs using it): {e}", out.display()))?;
@@ -1282,7 +1287,7 @@ mod tests {
         sh(&d, &["init", "-q", "--bare", remote.to_str().unwrap()]);
         sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
         sh(&d, &["push", "-q", "-u", "origin", "main"]);
-        let out = archive(&d, &out_dir).unwrap();
+        let out = archive(&d, &out_dir, &[]).unwrap();
         assert!(out.exists() && !d.exists());
         for p in [&remote, &out_dir] { let _ = fs::remove_dir_all(p); }
     }
