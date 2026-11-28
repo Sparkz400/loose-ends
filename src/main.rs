@@ -2,8 +2,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use eframe::egui;
-use loose_ends::{Branch, DEPS_WARNING, Repo, archive, archive_blocker, clean, fmt_bytes, group_key, outdated, push, quiet, rebuild_hint, scan, status};
-use std::collections::HashMap;
+use loose_ends::{
+    ArchiveFile, Branch, Cleanup, DEPS_WARNING, Repo, apply_cleanup, archive, archive_blocker, clean, cleanup_candidates, fetch,
+    fmt_bytes, group_key, list_archives, outdated, push, quiet, rebuild_hint, repair_index, restore, scan, scan_each, status,
+};
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,7 +33,7 @@ fn main() -> eframe::Result {
         remind = Some(total);
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1150.0, 720.0]).with_app_id("loose-ends"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1250.0, 720.0]).with_app_id("loose-ends"),
         ..Default::default()
     };
     eframe::run_native("loose-ends", options, Box::new(move |cc| Ok(Box::new(App::new(cc, roots, remind)))))
@@ -39,18 +43,27 @@ fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
+fn home() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map_or_else(|| ".".into(), PathBuf::from)
+}
+
 fn open_folder(p: &Path) {
     let cmd = if cfg!(windows) { "explorer" } else { "xdg-open" };
     let _ = std::process::Command::new(cmd).arg(p).spawn();
 }
 
 enum Msg {
-    Scanned(Vec<Repo>),
-    Cleaned(Vec<(Repo, Result<(), String>)>),
+    /// One repo read during a scan; the scan goes on.
+    Row(Repo),
+    /// The scan finished; these are all repos it found.
+    ScanDone(Vec<PathBuf>),
+    /// Fresh rows after an action, plus any errors to show.
+    Updated(Vec<Repo>, Vec<String>, String),
     Branches(PathBuf, Result<(Vec<Branch>, Option<String>), String>),
-    Pushed(Repo, Vec<String>),
+    Cleanup(PathBuf, Result<Cleanup, String>),
     Outdated(PathBuf, String),
     Archived(PathBuf, Result<PathBuf, String>),
+    Restored(Result<PathBuf, String>),
 }
 
 #[derive(PartialEq, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -68,12 +81,27 @@ struct PushDialog {
     default_remote: Option<String>,
 }
 
+struct TidyDialog {
+    repo: PathBuf,
+    c: Cleanup,
+    branches: Vec<bool>,
+    worktrees: Vec<bool>,
+}
+
+struct RestoreDialog {
+    files: Vec<(ArchiveFile, String)>,
+}
+
 struct App {
     roots: String,
     repos: Vec<Repo>,
     scanned_at: i64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    /// A running scan; rows already read in it are in `fresh` and can be acted on.
+    scanning: bool,
+    fresh: HashSet<PathBuf>,
+    /// A running action (clean, push, fetch, …); one at a time.
     busy: Option<String>,
     only_unfinished: bool,
     only_junk: bool,
@@ -82,25 +110,28 @@ struct App {
     sort: Sort,
     cleaning: Vec<CleanItem>,
     pushing: Option<PushDialog>,
+    tidying: Option<TidyDialog>,
+    restoring: Option<RestoreDialog>,
+    archiving: Option<PathBuf>,
     deps: HashMap<PathBuf, String>,
     status: String,
     remind_total: Option<u64>,
     remind_gb: u32,
     reminder_on: bool,
     archive_dir: String,
-    archiving: Option<PathBuf>,
 }
 
 const SEP: &str = if cfg!(windows) { ";" } else { ":" };
 
 impl App {
     fn new(cc: &eframe::CreationContext, roots: Vec<PathBuf>, remind_total: Option<u64>) -> Self {
-        let get = |k: &str| cc.storage.and_then(|s| eframe::get_value::<String>(s, k));
-        let saved_roots = get("roots").unwrap_or_else(|| {
-            std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|_| ".".into())
-        });
-        let roots = if roots.is_empty() { saved_roots } else { roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(SEP) };
         let storage = cc.storage;
+        let get = |k: &str| storage.and_then(|s| eframe::get_value::<String>(s, k));
+        let roots = if roots.is_empty() {
+            get("roots").unwrap_or_else(|| home().display().to_string())
+        } else {
+            roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(SEP)
+        };
         let (tx, rx) = channel();
         let mut app = App {
             repos: storage.and_then(|s| eframe::get_value(s, "cache")).unwrap_or_default(),
@@ -108,14 +139,11 @@ impl App {
             stale_days: storage.and_then(|s| eframe::get_value(s, "stale_days")).unwrap_or(30),
             sort: storage.and_then(|s| eframe::get_value(s, "sort")).unwrap_or(Sort::Junk),
             remind_gb: storage.and_then(|s| eframe::get_value(s, "remind_gb")).unwrap_or(20),
-            archive_dir: get("archive_dir").unwrap_or_else(|| {
-                let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|_| ".".into());
-                PathBuf::from(home).join("loose-ends-archive").display().to_string()
-            }),
-            only_clones: false, archiving: None,
-            roots, tx, rx, busy: None, only_unfinished: false, only_junk: false,
-            cleaning: vec![], pushing: None, deps: HashMap::new(), status: String::new(),
-            remind_total, reminder_on: reminder_exists(),
+            archive_dir: get("archive_dir").unwrap_or_else(|| home().join("loose-ends-archive").display().to_string()),
+            roots, tx, rx, scanning: false, fresh: HashSet::new(), busy: None,
+            only_unfinished: false, only_junk: false, only_clones: false,
+            cleaning: vec![], pushing: None, tidying: None, restoring: None, archiving: None,
+            deps: HashMap::new(), status: String::new(), remind_total, reminder_on: reminder_exists(),
         };
         app.start_scan();
         app
@@ -133,49 +161,87 @@ impl App {
 
     fn start_scan(&mut self) {
         let roots = self.root_paths();
-        self.job("Scanning…", move || Msg::Scanned(scan(&roots)));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let found = scan_each(&roots, |r| { let _ = tx.send(Msg::Row(r)); });
+            let _ = tx.send(Msg::ScanDone(found));
+        });
+        self.scanning = true;
+        self.fresh.clear();
     }
 
-    fn replace(&mut self, fresh: Repo) {
-        if let Some(r) = self.repos.iter_mut().find(|r| r.path == fresh.path) {
-            *r = fresh;
+    /// Insert or replace rows, drop rows whose folder is gone, and redo the cross-row links.
+    fn upsert(&mut self, rows: Vec<Repo>) {
+        for fresh in rows {
+            match self.repos.iter_mut().find(|r| r.path == fresh.path) {
+                Some(r) => *r = fresh,
+                None => self.repos.push(fresh),
+            }
         }
-        // Same rule as scan(): a worktree's shared stashes and unpushed commits show on its main repo's row.
+        self.repos.retain(|r| r.path.exists());
         loose_ends::link(&mut self.repos);
+    }
+
+    /// A row can be acted on once this scan has read it (or when no scan runs).
+    fn ready(&self, r: &Repo) -> bool {
+        self.busy.is_none() && (!self.scanning || self.fresh.contains(&r.path))
     }
 
     fn receive(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
-            self.busy = None;
             match msg {
-                Msg::Scanned(repos) => {
-                    self.status = format!("{} repos", repos.len());
-                    self.repos = repos;
-                    self.scanned_at = now();
+                Msg::Row(r) => {
+                    self.fresh.insert(r.path.clone());
+                    self.upsert(vec![r]);
                 }
-                Msg::Cleaned(results) => {
-                    let errors: Vec<String> = results.iter()
-                        .filter_map(|(r, res)| res.as_ref().err().map(|e| format!("{}: {e}", r.name()))).collect();
-                    for (r, _) in results { self.replace(r); }
-                    self.status = if errors.is_empty() { "Done. The folders are in the trash.".into() } else { errors.join("  |  ") };
+                Msg::ScanDone(found) => {
+                    self.repos.retain(|r| found.contains(&r.path));
+                    loose_ends::link(&mut self.repos);
+                    self.scanning = false;
+                    self.scanned_at = now();
+                    self.status = format!("{} repos", self.repos.len());
+                }
+                Msg::Updated(rows, errors, done) => {
+                    self.busy = None;
+                    self.upsert(rows);
+                    self.status = if errors.is_empty() { done } else { errors.join("  |  ") };
                 }
                 Msg::Branches(repo, Ok((bs, default_remote))) => {
+                    self.busy = None;
                     // New branches start unticked: publishing a branch is a bigger step than updating one.
                     let branches = bs.into_iter().map(|b| { let on = b.pushable() && b.upstream.is_some(); (b, on) }).collect();
                     self.pushing = Some(PushDialog { repo, branches, default_remote });
                 }
-                Msg::Branches(_, Err(e)) => self.status = e,
-                Msg::Pushed(repo, errors) => {
-                    self.status = if errors.is_empty() { format!("Pushed {}.", repo.name()) } else { errors.join("  |  ") };
-                    self.replace(repo);
+                Msg::Cleanup(repo, Ok(c)) => {
+                    self.busy = None;
+                    // Branches start ticked (git refuses unmerged ones anyway); worktrees start unticked,
+                    // since their folder goes to the trash with any ignored files in it.
+                    let (branches, worktrees) = (vec![true; c.branches.len()], vec![false; c.worktrees.len()]);
+                    self.tidying = Some(TidyDialog { repo, c, branches, worktrees });
                 }
-                Msg::Outdated(repo, text) => { self.deps.insert(repo, text); }
-                Msg::Archived(repo, Ok(out)) => {
-                    self.repos.retain(|r| r.path != repo);
-                    loose_ends::link(&mut self.repos);
-                    self.status = format!("Archived to {}. The repo folder is in the trash.", out.display());
+                Msg::Branches(_, Err(e)) | Msg::Cleanup(_, Err(e)) => { self.busy = None; self.status = e; }
+                Msg::Outdated(repo, text) => { self.busy = None; self.deps.insert(repo, text); }
+                Msg::Archived(repo, res) => {
+                    self.busy = None;
+                    match res {
+                        Ok(out) => {
+                            self.repos.retain(|r| r.path != repo);
+                            loose_ends::link(&mut self.repos);
+                            self.status = format!("Archived to {}. The repo folder is in the trash.", out.display());
+                        }
+                        Err(e) => self.status = e,
+                    }
                 }
-                Msg::Archived(_, Err(e)) => self.status = e,
+                Msg::Restored(res) => {
+                    self.busy = None;
+                    match res {
+                        Ok(dest) => {
+                            self.status = format!("Restored to {}.", dest.display());
+                            self.upsert(vec![status(&dest)]);
+                        }
+                        Err(e) => self.status = e,
+                    }
+                }
             }
         }
     }
@@ -187,24 +253,45 @@ impl App {
         }).collect();
     }
 
+    fn fetch_rows(&mut self, repos: Vec<PathBuf>) {
+        let n = repos.len();
+        self.job("Fetching…", move || {
+            let res: Vec<(Repo, Option<String>)> = repos.par_iter().map(|p| {
+                let e = fetch(p).err().map(|e| format!("{}: {e}", p.file_name().unwrap_or_default().to_string_lossy()));
+                (status(p), e)
+            }).collect();
+            let errors = res.iter().filter_map(|r| r.1.clone()).collect();
+            Msg::Updated(res.into_iter().map(|r| r.0).collect(), errors, format!("Fetched {n} repo(s)."))
+        });
+    }
+
+    /// Sum of build output per group (a repo plus its worktrees), and the group's size.
+    fn groups(&self) -> HashMap<PathBuf, (u64, usize)> {
+        let mut g: HashMap<PathBuf, (u64, usize)> = HashMap::new();
+        for r in &self.repos {
+            let e = g.entry(group_key(r).0.to_path_buf()).or_default();
+            e.0 += r.junk_bytes();
+            e.1 += 1;
+        }
+        g
+    }
+
     fn sorted(&self) -> Vec<&Repo> {
         let mut shown: Vec<&Repo> = self.repos.iter()
             .filter(|r| (!self.only_unfinished || r.unfinished()) && (!self.only_junk || r.junk_bytes() > 0) && (!self.only_clones || !r.clones.is_empty()))
             .collect();
-        // Rank groups (a repo plus its worktrees) by their combined value, keep worktrees under their repo.
-        let mut group_junk: HashMap<&Path, u64> = HashMap::new();
+        // Rank groups by their combined value, keep worktrees under their repo.
+        let groups = self.groups();
         let mut group_last: HashMap<&Path, i64> = HashMap::new();
         for r in &self.repos {
-            let g = group_key(r).0;
-            *group_junk.entry(g).or_default() += r.junk_bytes();
-            let l = group_last.entry(g).or_insert(i64::MIN);
+            let l = group_last.entry(group_key(r).0).or_insert(i64::MIN);
             *l = (*l).max(r.last_commit.unwrap_or(i64::MIN));
         }
         let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         shown.sort_by(|a, b| {
             let (ga, gb) = (group_key(a).0, group_key(b).0);
             let primary = match self.sort {
-                Sort::Junk => group_junk[gb].cmp(&group_junk[ga]),
+                Sort::Junk => groups[gb].0.cmp(&groups[ga].0),
                 Sort::Idle => group_last[ga].cmp(&group_last[gb]),
                 Sort::Name => name(ga).cmp(&name(gb)),
             };
@@ -231,6 +318,9 @@ fn set_reminder(on: bool, gb: u32, roots: &[PathBuf]) -> Result<(), String> {
     if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
 }
 
+/// What a row's "More" menu asked for.
+enum Action { Fetch, Tidy, Archive, Repair }
+
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "roots", &self.roots);
@@ -244,8 +334,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.receive();
-        let busy = self.busy.is_some();
-        if busy {
+        let idle = self.busy.is_none() && !self.scanning;
+        if !idle {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
 
@@ -261,18 +351,26 @@ impl eframe::App for App {
                 ui.label("Folders:");
                 ui.add(egui::TextEdit::singleline(&mut self.roots).desired_width(420.0))
                     .on_hover_text(format!("Separate several folders with {SEP}"));
-                if ui.add_enabled(!busy, egui::Button::new("Scan")).clicked() {
+                if ui.add_enabled(idle, egui::Button::new("Scan")).clicked() {
                     self.start_scan();
+                }
+                let fetchable: Vec<PathBuf> = self.repos.iter().filter(|r| r.main_repo.is_none() && r.remotes > 0).map(|r| r.path.clone()).collect();
+                if ui.add_enabled(idle && !fetchable.is_empty(), egui::Button::new("Fetch all"))
+                    .on_hover_text("git fetch --all --prune in every repo, so 'behind' and 'not pushed' match the remotes. Uses the network.")
+                    .clicked() { self.fetch_rows(fetchable); }
+                if self.scanning {
+                    ui.spinner();
+                    let old = self.repos.len().saturating_sub(self.fresh.len());
+                    ui.label(format!("Scanning… {} read", self.fresh.len()));
+                    if old > 0 && self.scanned_at > 0 {
+                        ui.weak(format!("({old} rows still from {} min ago)", (now() - self.scanned_at) / 60));
+                    }
                 }
                 if let Some(b) = &self.busy {
                     ui.spinner();
                     ui.label(b);
                 }
-                if self.busy.as_deref() == Some("Scanning…") && self.scanned_at > 0 && !self.repos.is_empty() {
-                    ui.weak(format!("(showing results from {} min ago)", (now() - self.scanned_at) / 60));
-                } else {
-                    ui.label(&self.status);
-                }
+                if idle { ui.label(&self.status); }
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.only_unfinished, "Only unfinished");
@@ -290,7 +388,7 @@ impl eframe::App for App {
                 let size: u64 = stale.iter().map(|r| r.junk_bytes()).sum();
                 let label = format!("Clean all stale ({} repos, {})", stale.len(), fmt_bytes(size));
                 let paths: Vec<PathBuf> = stale.iter().map(|r| r.path.clone()).collect();
-                if ui.add_enabled(!busy && !paths.is_empty(), egui::Button::new(label)).clicked() {
+                if ui.add_enabled(idle && !paths.is_empty(), egui::Button::new(label)).clicked() {
                     self.confirm_clean(paths);
                 }
             });
@@ -299,21 +397,23 @@ impl eframe::App for App {
             let mut clicked_clean = None;
             let mut clicked_push = None;
             let mut clicked_deps = None;
-            let mut clicked_archive = None;
+            let mut action: Option<(Action, PathBuf)> = None;
+            let groups = self.groups();
             let shown = self.sorted();
-            egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| {
-                egui::Grid::new("repos").striped(true).num_columns(7).show(ui, |ui| {
-                    for h in ["Repo", "Branch", "State", "Junk", "Last commit", "Dependencies", ""] {
+            egui::ScrollArea::vertical().max_height(ui.available_height() - 64.0).show(ui, |ui| {
+                egui::Grid::new("repos").striped(true).num_columns(8).show(ui, |ui| {
+                    for h in ["Repo", "Branch", "State", "Junk", "Only here", "Last commit", "Dependencies", ""] {
                         ui.strong(h);
                     }
                     ui.end_row();
                     for r in &shown {
+                        let ready = self.ready(r);
                         let label = if r.main_repo.is_some() { format!("   └ {}", r.name()) } else { r.name() };
                         let hover = match &r.main_repo {
                             Some(m) => format!("{}\nWorktree of {}", r.path.display(), m.display()),
                             None => r.path.display().to_string(),
                         };
-                        ui.label(label).on_hover_text(hover);
+                        if ready { ui.label(label) } else { ui.weak(label) }.on_hover_text(hover);
                         ui.label(&r.branch);
                         let st = r.state();
                         let state = if r.error.is_some() {
@@ -327,18 +427,39 @@ impl eframe::App for App {
                             let list = r.clones.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join("\n");
                             state.on_hover_text(format!("Also cloned from {} at:\n{list}", r.origin.as_deref().unwrap_or("")));
                         }
-                        let junk = ui.label(fmt_bytes(r.junk_bytes()));
+
+                        // Junk, with the group's total on a repo that has worktrees.
+                        let (gsum, gcount) = groups.get(&r.path).copied().unwrap_or((0, 1));
+                        let junk_text = if r.main_repo.is_none() && gcount > 1 {
+                            format!("{}  (Σ {} with {} worktree(s))", fmt_bytes(r.junk_bytes()), fmt_bytes(gsum), gcount - 1)
+                        } else {
+                            fmt_bytes(r.junk_bytes())
+                        };
+                        let junk = ui.label(junk_text);
                         if !r.junk.is_empty() {
                             let list = r.junk.iter()
                                 .map(|j| format!("{}  {}  — {}", j.path.strip_prefix(&r.path).unwrap_or(&j.path).display(), fmt_bytes(j.size), rebuild_hint(&j.path)))
                                 .collect::<Vec<_>>().join("\n");
                             junk.on_hover_text(list);
                         }
+
+                        // Files that exist only on this disk.
+                        if r.local_files.is_empty() {
+                            ui.weak("—");
+                        } else {
+                            let total: u64 = r.local_files.iter().map(|f| f.size).sum();
+                            let list = r.local_files.iter()
+                                .map(|f| format!("{}  {}", f.path.strip_prefix(&r.path).unwrap_or(&f.path).display(), fmt_bytes(f.size)))
+                                .collect::<Vec<_>>().join("\n");
+                            ui.label(format!("{} · {}", r.local_files.len(), fmt_bytes(total)))
+                                .on_hover_text(format!("Ignored by git, not build output, so not in any remote. Back these up yourself:\n{list}"));
+                        }
+
                         ui.label(r.idle_text());
                         match self.deps.get(&r.path) {
                             Some(t) => { ui.label(t.lines().next().unwrap_or("")).on_hover_text(t); }
                             None => {
-                                if ui.add_enabled(!busy, egui::Button::new("Check").small())
+                                if ui.add_enabled(ready, egui::Button::new("Check").small())
                                     .on_hover_text(format!("Looks for newer Cargo, npm and .NET packages in this repo and its subfolders. {DEPS_WARNING}"))
                                     .clicked() { clicked_deps = Some(r.path.clone()); }
                             }
@@ -347,29 +468,47 @@ impl eframe::App for App {
                             if ui.button("Open").clicked() {
                                 open_folder(&r.path);
                             }
-                            let can = !busy && !r.dirty() && r.error.is_none() && !r.junk.is_empty();
+                            let can = ready && !r.dirty() && r.error.is_none() && !r.junk.is_empty();
                             let why = if r.dirty() { "Commit, stash or remove changed and untracked files first" } else { "Choose build folders to move to the trash" };
                             if ui.add_enabled(can, egui::Button::new("Clean…")).on_hover_text(why).on_disabled_hover_text(why).clicked() {
                                 clicked_clean = Some(r.path.clone());
                             }
                             if (r.unpushed > 0 || r.ahead > 0) && r.remotes > 0
-                                && ui.add_enabled(!busy, egui::Button::new("Push…")).on_hover_text("Choose branches to push (never forced)").clicked() {
+                                && ui.add_enabled(ready, egui::Button::new("Push…")).on_hover_text("Choose branches to push (never forced)").clicked() {
                                 clicked_push = Some(r.path.clone());
                             }
-                            if r.main_repo.is_none() {
-                                let blocker = archive_blocker(r);
-                                let why = blocker.map_or("Pack it into the archive folder, check the archive, then move the repo to the trash".to_string(), |b| format!("Can't archive: {b}"));
-                                if ui.add_enabled(!busy && blocker.is_none(), egui::Button::new("Archive…")).on_hover_text(&why).on_disabled_hover_text(&why).clicked() {
-                                    clicked_archive = Some(r.path.clone());
-                                }
-                            }
+                            ui.add_enabled_ui(ready, |ui| {
+                                ui.menu_button("More", |ui| {
+                                    let main = r.main_repo.is_none();
+                                    if ui.add_enabled(main && r.remotes > 0, egui::Button::new("Fetch"))
+                                        .on_hover_text("git fetch --all --prune. Uses the network.").clicked() {
+                                        action = Some((Action::Fetch, r.path.clone())); ui.close();
+                                    }
+                                    if ui.add_enabled(main && r.error.is_none(), egui::Button::new("Tidy branches and worktrees…"))
+                                        .on_hover_text("Delete merged branches and remove merged, unchanged worktrees, after a preview").clicked() {
+                                        action = Some((Action::Tidy, r.path.clone())); ui.close();
+                                    }
+                                    if main {
+                                        let blocker = archive_blocker(r);
+                                        let why = blocker.map_or("Pack it into the archive folder, check the archive, then move the repo to the trash".to_string(), |b| format!("Can't archive: {b}"));
+                                        if ui.add_enabled(blocker.is_none(), egui::Button::new("Archive…")).on_hover_text(&why).on_disabled_hover_text(&why).clicked() {
+                                            action = Some((Action::Archive, r.path.clone())); ui.close();
+                                        }
+                                    }
+                                    let slow = r.error.as_deref().is_some_and(|e| e.contains("took longer than"));
+                                    if ui.add_enabled(slow, egui::Button::new("Repair slow status"))
+                                        .on_hover_text("For a repo that times out: let git re-check file timestamps once and save the result, like a normal `git status` does. Can take minutes.")
+                                        .clicked() {
+                                        action = Some((Action::Repair, r.path.clone())); ui.close();
+                                    }
+                                });
+                            });
                         });
                         ui.end_row();
                     }
                 });
             });
             if let Some(p) = clicked_clean { self.confirm_clean(vec![p]); }
-            if clicked_archive.is_some() { self.archiving = clicked_archive; }
             if let Some(p) = clicked_push { self.job("Reading branches…", move || Msg::Branches(p.clone(), loose_ends::branches(&p))); }
             if let Some(p) = clicked_deps {
                 self.job("Checking dependencies…", move || {
@@ -380,11 +519,29 @@ impl eframe::App for App {
                     Msg::Outdated(p, text)
                 });
             }
+            match action {
+                Some((Action::Fetch, p)) => self.fetch_rows(vec![p]),
+                Some((Action::Tidy, p)) => self.job("Looking for merged branches…", move || Msg::Cleanup(p.clone(), cleanup_candidates(&p))),
+                Some((Action::Archive, p)) => self.archiving = Some(p),
+                Some((Action::Repair, p)) => self.job("Repairing (can take minutes)…", move || {
+                    let e: Vec<String> = repair_index(&p).err().into_iter().collect();
+                    Msg::Updated(vec![status(&p)], e, "Repaired. The next scans of this repo should be fast.".into())
+                }),
+                None => {}
+            }
 
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("Archive folder:");
                 ui.add(egui::TextEdit::singleline(&mut self.archive_dir).desired_width(420.0));
+                if ui.add_enabled(self.busy.is_none(), egui::Button::new("Restore…")).on_hover_text("Unpack an archived repo").clicked() {
+                    let fallback = self.root_paths().first().cloned().unwrap_or_else(home);
+                    let files = list_archives(Path::new(&self.archive_dir)).into_iter().map(|a| {
+                        let dest = a.origin.as_ref().and_then(|o| o.parent().map(Path::to_path_buf)).unwrap_or_else(|| fallback.clone());
+                        (a, dest.display().to_string())
+                    }).collect();
+                    self.restoring = Some(RestoreDialog { files });
+                }
             });
             ui.horizontal(|ui| {
                 ui.label("Weekly reminder (Mondays 10:00) when build output exceeds");
@@ -410,7 +567,13 @@ impl eframe::App for App {
         self.clean_dialog(ui.ctx());
         self.push_dialog(ui.ctx());
         self.archive_dialog(ui.ctx());
+        self.tidy_dialog(ui.ctx());
+        self.restore_dialog(ui.ctx());
     }
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 impl App {
@@ -421,7 +584,7 @@ impl App {
             ui.label("You can restore them from the trash. The next build of these projects starts from scratch.");
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                 for item in &mut self.cleaning {
-                    ui.strong(item.repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                    ui.strong(file_name(&item.repo));
                     for (p, size, on) in &mut item.folders {
                         let rel = p.strip_prefix(&item.repo).unwrap_or(p).display().to_string();
                         ui.checkbox(on, format!("{rel}   {}   — {}", fmt_bytes(*size), rebuild_hint(p)));
@@ -439,7 +602,11 @@ impl App {
             let items: Vec<(PathBuf, Vec<PathBuf>)> = std::mem::take(&mut self.cleaning).into_iter()
                 .map(|i| (i.repo, i.folders.into_iter().filter(|f| f.2).map(|f| f.0).collect()))
                 .filter(|(_, f): &(PathBuf, Vec<PathBuf>)| !f.is_empty()).collect();
-            self.job("Moving to trash…", move || Msg::Cleaned(items.iter().map(|(repo, folders)| clean(repo, folders)).collect()));
+            self.job("Moving to trash…", move || {
+                let res: Vec<(Repo, Result<(), String>)> = items.iter().map(|(repo, folders)| clean(repo, folders)).collect();
+                let errors = res.iter().filter_map(|(r, e)| e.as_ref().err().map(|e| format!("{}: {e}", r.name()))).collect();
+                Msg::Updated(res.into_iter().map(|r| r.0).collect(), errors, "Done. The folders are in the trash.".into())
+            });
         } else if no || modal.should_close() {
             self.cleaning.clear();
         }
@@ -448,7 +615,7 @@ impl App {
     fn push_dialog(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.pushing else { return };
         let modal = egui::Modal::new(egui::Id::unique("push")).show(ctx, |ui| {
-            ui.heading(format!("Push branches of {}?", d.repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            ui.heading(format!("Push branches of {}?", file_name(&d.repo)));
             ui.label("Plain git push, never forced. Diverged branches are skipped.");
             if d.branches.is_empty() { ui.label("Nothing to push."); }
             egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
@@ -469,10 +636,83 @@ impl App {
             self.job("Pushing…", move || {
                 let errors = d.branches.iter().filter(|b| b.1)
                     .filter_map(|(b, _)| push(&d.repo, b, d.default_remote.as_deref()).err()).collect();
-                Msg::Pushed(status(&d.repo), errors)
+                Msg::Updated(vec![status(&d.repo)], errors, format!("Pushed {}.", file_name(&d.repo)))
             });
         } else if no || modal.should_close() {
             self.pushing = None;
+        }
+    }
+
+    fn tidy_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.tidying else { return };
+        let modal = egui::Modal::new(egui::Id::unique("tidy")).show(ctx, |ui| {
+            ui.heading(format!("Tidy {}?", file_name(&d.repo)));
+            ui.label(format!("Everything listed is fully merged into {}.", d.c.base));
+            if d.c.branches.is_empty() && d.c.worktrees.is_empty() && d.c.stale == 0 {
+                ui.label("Nothing to tidy.");
+            }
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                if !d.c.branches.is_empty() {
+                    ui.strong("Delete branches (git branch -d, refuses anything unmerged)");
+                    for (b, on) in d.c.branches.iter().zip(&mut d.branches) { ui.checkbox(on, b); }
+                }
+                if !d.c.worktrees.is_empty() {
+                    ui.strong("Remove worktrees: the folder goes to the trash, including build output and ignored files");
+                    for ((dir, branch), on) in d.c.worktrees.iter().zip(&mut d.worktrees) {
+                        let b = branch.as_deref().map_or("detached".to_string(), |b| format!("branch {b}, deleted too"));
+                        ui.checkbox(on, format!("{}   ({b})", dir.display()));
+                    }
+                }
+                if d.c.stale > 0 { ui.label(format!("{} worktree entr(ies) whose folder is gone will be pruned.", d.c.stale)); }
+                if !d.c.kept.is_empty() {
+                    ui.weak(format!("Kept: {} — their remote branch was deleted, but they have commits that are not merged.", d.c.kept.join(", ")));
+                }
+            });
+            let n = d.branches.iter().chain(&d.worktrees).filter(|b| **b).count();
+            ui.horizontal(|ui| (
+                ui.add_enabled(n > 0 || d.c.stale > 0, egui::Button::new("Tidy")).clicked(),
+                ui.button("Cancel").clicked(),
+            )).inner
+        });
+        let (yes, no) = modal.inner;
+        if yes {
+            let d = self.tidying.take().unwrap();
+            let branches: Vec<String> = d.c.branches.iter().zip(&d.branches).filter(|x| *x.1).map(|x| x.0.clone()).collect();
+            let worktrees: Vec<PathBuf> = d.c.worktrees.iter().zip(&d.worktrees).filter(|x| *x.1).map(|x| x.0.0.clone()).collect();
+            self.job("Tidying…", move || {
+                let errors = apply_cleanup(&d.repo, &branches, &worktrees);
+                Msg::Updated(vec![status(&d.repo)], errors, format!("Tidied {}.", file_name(&d.repo)))
+            });
+        } else if no || modal.should_close() {
+            self.tidying = None;
+        }
+    }
+
+    fn restore_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.restoring else { return };
+        let mut chosen = None;
+        let modal = egui::Modal::new(egui::Id::unique("restore")).show(ctx, |ui| {
+            ui.heading("Restore an archived repo");
+            if d.files.is_empty() { ui.label(format!("No archives in {}.", self.archive_dir)); }
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                egui::Grid::new("archives").num_columns(4).show(ui, |ui| {
+                    for (i, (a, dest)) in d.files.iter_mut().enumerate() {
+                        ui.label(file_name(&a.path));
+                        ui.label(fmt_bytes(a.size));
+                        ui.add(egui::TextEdit::singleline(dest).desired_width(320.0)).on_hover_text("Unpacked into this folder");
+                        if ui.button("Restore").clicked() { chosen = Some(i); }
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.button("Close").clicked()
+        });
+        if let Some(i) = chosen {
+            let (a, dest) = d.files[i].clone();
+            self.restoring = None;
+            self.job("Restoring…", move || Msg::Restored(restore(&a.path, Path::new(&dest))));
+        } else if modal.inner || modal.should_close() {
+            self.restoring = None;
         }
     }
 
@@ -486,7 +726,7 @@ impl App {
             ui.label(format!("1. Packs the repo with its history, but without build folders, into\n    {}", target.display()));
             ui.label("2. Checks that every tracked file and the git history are in the archive.");
             ui.label(format!("3. Moves the repo folder, including {} of build output, to the trash.", fmt_bytes(r.junk_bytes())));
-            ui.weak("Everything in this repo is on a remote. Restore later with: tar -xzf <archive>");
+            ui.weak("Everything in this repo is on a remote. Restore later with Restore… or tar -xzf <archive>.");
             ui.horizontal(|ui| (ui.button("Archive").clicked(), ui.button("Cancel").clicked())).inner
         });
         let (yes, no) = modal.inner;
