@@ -68,15 +68,21 @@ pub fn classify(stderr: &str) -> RemoteHealth {
 // shortcut: credential.helper from the repo's config still runs on an HTTP login prompt; clearing it would drop the user's own too.
 pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String> {
     let names = crate::git(path, &["remote"])?;
-    // A user's own ssh setup (plink, a wrapper) wins; BatchMode only replaces git's default `ssh`, or one the repo's config names.
-    let own_ssh = ["GIT_SSH_COMMAND", "GIT_SSH"].iter().any(|v| std::env::var_os(v).is_some())
-        || crate::git(path, &["config", "--show-scope", "--get", "core.sshCommand"])
-            .is_ok_and(|o| !matches!(o.split('\t').next(), Some("local" | "worktree")));
+    // "<scope>\t<key> <value>" lines of the two settings that name a program to run.
+    let set = crate::git(path, &["config", "--show-scope", "--get-regexp", r"^core\.(sshcommand|gitproxy)$"]).unwrap_or_default();
+    let set_by = |key: &str, repo: bool| set.lines().filter_map(|l| l.split_once('\t'))
+        .any(|(scope, kv)| kv.split(' ').next() == Some(key) && repo == matches!(scope, "local" | "worktree"));
+    let env = |v: &str| std::env::var_os(v).is_some();
+    // A user's own ssh setup (plink, a wrapper) wins; BatchMode only replaces git's default `ssh`, or one the repo's config
+    // names, which git would take even over GIT_SSH (GIT_SSH_COMMAND still beats the -c below).
+    let own_ssh = !set_by("core.sshcommand", true) && (env("GIT_SSH_COMMAND") || env("GIT_SSH") || set_by("core.sshcommand", false));
     Ok(names.lines().filter(|n| !n.is_empty()).map(|name| {
         // Same flags as `git_with_limit`, which cannot set the extra variables.
         let mut cmd = quiet("git");
         cmd.arg("-C").arg(path).args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"]);
         if !own_ssh { cmd.args(["-c", "core.sshCommand=ssh -o BatchMode=yes"]); }
+        // A set GIT_PROXY_COMMAND, even empty, makes git skip every core.gitProxy (a program it runs for git:// remotes).
+        if set_by("core.gitproxy", true) && !env("GIT_PROXY_COMMAND") { cmd.env("GIT_PROXY_COMMAND", ""); }
         // No prompt from git, its askpass helper or Git Credential Manager; English messages for `classify`.
         // --upload-pack: the repo's config cannot swap in another program (remote.<name>.uploadpack).
         cmd.args(["ls-remote", "--upload-pack=git-upload-pack", "--heads", "--", name])
@@ -181,16 +187,30 @@ mod tests {
         let (repo, ok) = (d.join("repo"), d.join("ok.git"));
         sh(&d, &["init", "-q", "--bare", ok.to_str().unwrap()]);
         sh(&d, &["init", "-q", repo.to_str().unwrap()]);
+        // git runs a gitProxy without a shell (Git for Windows reads the #! line itself).
+        let proxy = d.join("proxy.sh");
+        std::fs::write(&proxy, "#!/bin/sh\nmkdir ran-proxy\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&proxy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         // Each makes a folder in the repo if git runs it; `#` ends the arguments git appends.
         for (k, v) in [("protocol.ext.allow", "always"), ("remote.e.url", "ext::git init -q ran-ext"),
             ("remote.l.url", ok.to_str().unwrap()), ("remote.l.uploadpack", "git init -q ran-uploadpack #"),
-            ("remote.s.url", "ssh://nonexistent.invalid/x.git"), ("core.sshCommand", "git init -q ran-ssh #")] {
+            ("remote.s.url", "ssh://nonexistent.invalid/x.git"), ("core.sshCommand", "git init -q ran-ssh #"),
+            ("remote.g.url", "git://127.0.0.1:1/x"), ("core.gitProxy", proxy.to_str().unwrap())] {
             sh(&repo, &["config", k, v]);
         }
         let h = check_remotes(&repo).unwrap();
-        for ran in ["ran-ext", "ran-uploadpack", "ran-ssh"] { assert!(!repo.join(ran).exists(), "{ran}: {h:?}"); }
+        for ran in ["ran-ext", "ran-uploadpack", "ran-ssh", "ran-proxy"] { assert!(!repo.join(ran).exists(), "{ran}: {h:?}"); }
         assert_eq!(h.iter().find(|r| r.0 == "l").unwrap().1, RemoteHealth::Ok, "a local remote still works");
         let _ = std::fs::remove_dir_all(&d);
+        // Again with GIT_SSH set (plink users): git takes the repo's core.sshCommand over it. A child process, as the
+        // environment is process-wide.
+        if std::env::var_os("GIT_SSH").is_none() {
+            let o = Command::new(std::env::current_exe().unwrap()).args(["--exact", "remotes::tests::a_repos_own_config_starts_no_program"])
+                .env("GIT_SSH", "ssh").output().unwrap();
+            let out = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success() && out.contains("1 passed"), "with GIT_SSH: {out}");
+        }
     }
 
     /// An unplugged disk says nothing about whether the repo on it still exists.
