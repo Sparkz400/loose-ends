@@ -467,6 +467,7 @@ impl eframe::App for App {
                 // [remotes] toolbar buttons
 
                 // [overview] toolbar buttons
+                // shortcut: code that edits the folders and starts a scan in one frame tags that scan with the old folders, capture them in start_scan if a feature does that.
                 if !self.scanning { self.overview_roots = self.root_paths(); }
                 if ui.button("Overview…").on_hover_text("Which repos hold the build output, and how the total changed over time").clicked() {
                     self.overview_open = true;
