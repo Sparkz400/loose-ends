@@ -27,8 +27,13 @@ pub struct Junk {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)] // results cached by an older version still load
 pub struct Repo {
     pub path: PathBuf,
+    /// Normalised URL of `origin` (or the first remote), used to find duplicate clones.
+    pub origin: Option<String>,
+    /// Other repos in the scan cloned from the same remote.
+    pub clones: Vec<PathBuf>,
     pub branch: String,
     pub upstream: Option<String>,
     /// Tracked files with changes.
@@ -88,6 +93,7 @@ impl Repo {
         if self.behind > 0 { s.push(format!("{} behind", self.behind)); }
         if self.upstream.is_none() && self.last_commit.is_some() && self.remotes > 0 && self.branch != "(detached)" { s.push("no upstream".into()); }
         if self.stashes > 0 { s.push(format!("{} stash", self.stashes)); }
+        if !self.clones.is_empty() { s.push(format!("{} other clone(s)", self.clones.len())); }
         if s.is_empty() { "clean".into() } else { s.join(", ") }
     }
     pub fn idle_text(&self) -> String {
@@ -205,6 +211,8 @@ fn git_with_limit(repo: &Path, args: &[&str], secs: u64) -> Result<String, Strin
         .arg("-C")
         .arg(repo)
         .arg("--no-optional-locks") // don't take index.lock while the user's IDE has the repo open
+        // A repo's own config can name a program for git to run on status; never run it from a scan.
+        .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0"), secs)?;
     if ok { Ok(out) } else { Err(err.trim().to_string()) }
@@ -300,7 +308,10 @@ pub fn status(path: &Path) -> Repo {
     r.main_repo = main_repo_of(path);
     // Fails on a repo with no commits yet, which leaves last_commit empty.
     r.last_commit = git(path, &["log", "-1", "--format=%ct"]).ok().and_then(|s| s.trim().parse().ok());
-    r.remotes = git(path, &["remote"]).map_or(0, |s| s.lines().count() as u32);
+    if let Ok(out) = git(path, &["remote", "-v"]) {
+        let (n, url) = parse_remotes(&out);
+        (r.remotes, r.origin) = (n, url.map(|u| normalize_url(&u)));
+    }
     if r.remotes > 0 {
         r.unpushed = git(path, &["rev-list", "--count", "--branches", "--not", "--remotes"])
             .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
@@ -310,8 +321,56 @@ pub fn status(path: &Path) -> Repo {
 
 pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
     let mut repos: Vec<Repo> = find_repos(roots).par_iter().map(|p| status(p)).collect();
-    link_worktrees(&mut repos);
+    link(&mut repos);
     repos
+}
+
+/// Everything that depends on more than one row: worktree groups and duplicate clones.
+pub fn link(repos: &mut [Repo]) {
+    link_worktrees(repos);
+    link_clones(repos);
+}
+
+/// `git remote -v` → (number of remotes, fetch URL of `origin` or else the first remote).
+pub fn parse_remotes(out: &str) -> (u32, Option<String>) {
+    let mut names: Vec<(&str, &str)> = Vec::new();
+    for l in out.lines() {
+        let mut f = l.split_whitespace();
+        if let (Some(n), Some(u)) = (f.next(), f.next()) {
+            if !names.iter().any(|x| x.0 == n) { names.push((n, u)) }
+        }
+    }
+    let url = names.iter().find(|x| x.0 == "origin").or(names.first()).map(|x| x.1.to_string());
+    (names.len() as u32, url)
+}
+
+/// The same remote spelled as https, ssh or scp-style (`git@host:owner/repo.git`) gives the same key.
+pub fn normalize_url(u: &str) -> String {
+    let mut s = u.trim().replace('\\', "/").to_lowercase();
+    let scheme = s.find("://").map(|i| i + 3);
+    if let Some(i) = scheme { s = s[i..].to_string(); }
+    // Drop "user@" in front of the host.
+    if let Some(at) = s.find('@').filter(|&at| !s[..at].contains('/')) { s = s[at + 1..].to_string(); }
+    // scp-style host:path; a single letter before ':' is a Windows drive, not a host.
+    if scheme.is_none() && let Some(c) = s.find(':').filter(|&c| c > 1 && !s[..c].contains('/')) {
+        s.replace_range(c..=c, "/");
+    }
+    s.trim_end_matches('/').trim_end_matches(".git").trim_end_matches('/').to_string()
+}
+
+/// Mark repos (not worktrees) that were cloned from the same remote.
+// shortcut: lowercases the whole URL, so two remotes differing only in path case count as one.
+pub fn link_clones(repos: &mut [Repo]) {
+    let mut by_origin: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for r in repos.iter().filter(|r| r.main_repo.is_none()) {
+        if let Some(o) = &r.origin { by_origin.entry(o.clone()).or_default().push(r.path.clone()) }
+    }
+    for r in repos.iter_mut() {
+        r.clones = match (&r.origin, r.main_repo.is_none()) {
+            (Some(o), true) => by_origin[o].iter().filter(|p| **p != r.path).cloned().collect(),
+            _ => vec![],
+        };
+    }
 }
 
 /// Point each worktree at its main repo's row (git stores the link as an absolute path, the
@@ -451,42 +510,169 @@ fn tool(name: &str) -> Command {
             std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo"))
         });
         let exe = home.map(|h| h.join("bin").join(if cfg!(windows) { "cargo.exe" } else { "cargo" }));
-        if let Some(exe) = exe.filter(|e| e.exists()) {
-            return quiet(&exe.to_string_lossy());
-        }
+        let mut c = quiet(&exe.filter(|e| e.exists()).map_or("cargo".into(), |e| e.to_string_lossy().into_owned()));
+        // Ignore a repo's rust-toolchain.toml, which could point rustup at a program inside the repo.
+        c.env("RUSTUP_TOOLCHAIN", "stable");
+        return c;
     }
     // npm is a .cmd script on Windows, which Command only finds with its extension.
     quiet(if cfg!(windows) && name == "npm" { "npm.cmd" } else { name })
 }
 
-/// Check the repo root for Cargo, npm and .NET projects. Needs the network; .NET also restores (writes obj/).
-// shortcut: only manifests at the repo root; walk subfolders for monorepos.
-pub fn outdated(path: &Path) -> Vec<(&'static str, Result<String, String>)> {
+/// Shown wherever a dependency check can be started.
+pub const DEPS_WARNING: &str = "Needs the network. The .NET check restores packages and evaluates the project files, \
+which can run build logic from the repo, and Cargo and npm read the repo's own config: only check repos you trust.";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Eco { Cargo, Npm, Dotnet }
+
+/// Project folders in a repo, up to 4 levels deep, skipping build output, hidden folders and nested repos.
+/// A Cargo or .NET folder inside another one of its kind is skipped: the outer workspace or solution covers it.
+pub fn manifest_dirs(repo: &Path) -> Vec<(Eco, PathBuf)> {
+    fn walk(dir: &Path, depth: u32, root: bool, out: &mut Vec<(Eco, PathBuf)>) {
+        if !root && dir.join(".git").exists() { return; }
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        let mut subdirs = Vec::new();
+        let (mut cargo, mut npm, mut dotnet) = (false, false, false);
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                if !name.starts_with('.') && !JUNK.contains(&name.as_str()) { subdirs.push(e.path()) }
+            } else {
+                cargo |= name == "Cargo.toml";
+                npm |= name == "package.json";
+                dotnet |= [".sln", ".slnx", ".csproj"].iter().any(|x| name.ends_with(x));
+            }
+        }
+        let inside = |eco: Eco, out: &Vec<(Eco, PathBuf)>| out.iter().any(|(e, p)| *e == eco && dir.starts_with(p));
+        if cargo && !inside(Eco::Cargo, out) { out.push((Eco::Cargo, dir.to_path_buf())) }
+        if dotnet && !inside(Eco::Dotnet, out) { out.push((Eco::Dotnet, dir.to_path_buf())) }
+        if npm { out.push((Eco::Npm, dir.to_path_buf())) }
+        if depth > 0 {
+            subdirs.sort();
+            for d in subdirs { walk(&d, depth - 1, false, out) }
+        }
+    }
     let mut out = Vec::new();
-    if path.join("Cargo.toml").exists() {
-        let r = run(tool("cargo").args(["update", "--dry-run"]).current_dir(path), NETWORK_SECS).and_then(|(ok, _, err)| {
-            if !ok { return Err(err.lines().find(|l| l.starts_with("error")).unwrap_or("cargo failed").to_string()); }
-            let (c, m) = parse_cargo_dry_run(&err);
-            Ok(format!("{c} compatible update(s), {m} behind a newer major version"))
-        });
-        out.push(("Cargo", r));
-    }
-    if path.join("package.json").exists() {
-        // npm outdated exits 1 when something is outdated, so judge by the output.
-        let r = run(tool("npm").args(["outdated", "--json"]).current_dir(path), NETWORK_SECS).and_then(|(_, o, err)| {
-            if o.trim_start().starts_with('{') { Ok(format!("{} outdated package(s)", count_key(&o, "latest"))) } else { Err(err.trim().lines().next().unwrap_or("npm failed").to_string()) }
-        });
-        out.push(("npm", r));
-    }
-    let dotnet = fs::read_dir(path).into_iter().flatten().flatten()
-        .any(|e| e.path().extension().is_some_and(|x| x == "sln" || x == "slnx" || x == "csproj"));
-    if dotnet {
-        let r = run(tool("dotnet").args(["list", "package", "--outdated", "--format", "json"]).current_dir(path), NETWORK_SECS).and_then(|(ok, o, err)| {
-            if ok { Ok(format!("{} outdated package(s)", count_key(&o, "latestVersion"))) } else { Err(o.lines().chain(err.lines()).find(|l| l.contains("error")).unwrap_or("dotnet failed").trim().to_string()) }
-        });
-        out.push((".NET", r));
-    }
+    walk(repo, 4, true, &mut out);
     out
+}
+
+/// Check every Cargo, npm and .NET project in the repo. See [`DEPS_WARNING`].
+pub fn outdated(path: &Path) -> Vec<(String, Result<String, String>)> {
+    manifest_dirs(path).into_iter().map(|(eco, dir)| {
+        let r = match eco {
+            Eco::Cargo => run(tool("cargo").args(["update", "--dry-run"]).current_dir(&dir), NETWORK_SECS).and_then(|(ok, _, err)| {
+                if !ok { return Err(err.lines().find(|l| l.starts_with("error")).unwrap_or("cargo failed").to_string()); }
+                let (c, m) = parse_cargo_dry_run(&err);
+                Ok(format!("{c} compatible update(s), {m} behind a newer major version"))
+            }),
+            // npm outdated exits 1 when something is outdated, so judge by the output.
+            Eco::Npm => run(tool("npm").args(["outdated", "--json"]).current_dir(&dir), NETWORK_SECS).and_then(|(_, o, err)| {
+                if o.trim_start().starts_with('{') { Ok(format!("{} outdated package(s)", count_key(&o, "latest"))) } else { Err(err.trim().lines().next().unwrap_or("npm failed").to_string()) }
+            }),
+            Eco::Dotnet => run(tool("dotnet").args(["list", "package", "--outdated", "--format", "json"]).current_dir(&dir), NETWORK_SECS).and_then(|(ok, o, err)| {
+                if ok { Ok(format!("{} outdated package(s)", count_key(&o, "latestVersion"))) } else { Err(o.lines().chain(err.lines()).find(|l| l.contains("error")).unwrap_or("dotnet failed").trim().to_string()) }
+            }),
+        };
+        let name = match eco { Eco::Cargo => "Cargo", Eco::Npm => "npm", Eco::Dotnet => ".NET" };
+        let rel = dir.strip_prefix(path).unwrap_or(&dir).to_string_lossy().replace('\\', "/");
+        (if rel.is_empty() { name.to_string() } else { format!("{name} ({rel})") }, r)
+    }).collect()
+}
+
+// ---- archiving ----
+
+/// Why a repo cannot be archived, or None when everything in it is safe on a remote.
+pub fn archive_blocker(r: &Repo) -> Option<&'static str> {
+    if r.error.is_some() { return Some("git reported an error") }
+    if r.main_repo.is_some() || r.path.join(".git").is_file() { return Some("worktrees and submodules are removed with git, not archived") }
+    if r.dirty() { return Some("has changed or untracked files") }
+    if r.stashes > 0 { return Some("has stashes") }
+    if r.remotes == 0 { return Some("has no remote") }
+    if r.unpushed > 0 { return Some("has commits that are on no remote") }
+    if r.last_commit.is_none() { return Some("has no commits") }
+    None
+}
+
+fn tar() -> Command {
+    // Windows ships bsdtar here; a Git-for-Windows `tar` earlier on PATH would read `C:\…` as a remote host.
+    if cfg!(windows) {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        quiet(&format!(r"{root}\System32\tar.exe"))
+    } else {
+        quiet("tar")
+    }
+}
+
+/// Days since 1970-01-01 → (year, month, day); Howard Hinnant's civil_from_days.
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// Pack the repo (history, tracked and ignored files, but no build output) into
+/// `<dir>/<name>-<date>.tar.gz`, then check that every tracked file and the .git folder are in it.
+/// Leaves the repo untouched. Refuses repos with anything that is not on a remote.
+pub fn archive_to(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let fresh = status(path);
+    if let Some(why) = archive_blocker(&fresh) { return Err(format!("not archived: {why}")) }
+    let worktrees = git(path, &["worktree", "list", "--porcelain"])?;
+    if worktrees.lines().filter(|l| l.starts_with("worktree ")).count() > 1 {
+        return Err("not archived: the repo has linked worktrees; remove them first".into());
+    }
+    let name = path.file_name().ok_or("no folder name")?.to_string_lossy().into_owned();
+    // Absolute paths: tar's -C would otherwise change what a relative archive path means.
+    let parent = std::path::absolute(path).map_err(|e| e.to_string())?.parent().ok_or("no parent folder")?.to_path_buf();
+    let (y, m, d) = civil(now().div_euclid(86_400));
+    fs::create_dir_all(dir).map_err(|e| format!("archive folder: {e}"))?;
+    let out = std::path::absolute(dir).map_err(|e| e.to_string())?.join(format!("{name}-{y:04}-{m:02}-{d:02}.tar.gz"));
+    if out.exists() { return Err(format!("{} already exists", out.display())) }
+
+    let excluded: Vec<String> = fresh.junk.iter()
+        .filter_map(|j| j.path.strip_prefix(path).ok())
+        .map(|rel| format!("{name}/{}", rel.to_string_lossy().replace('\\', "/"))).collect();
+    let mut cmd = tar();
+    cmd.arg("-C").arg(&parent).arg("-czf").arg(&out);
+    // shortcut: exclude patterns are globs, so a repo or folder name with * ? [ could match more; the check below catches a missing file.
+    for e in &excluded { cmd.args(["--exclude", e]); }
+    cmd.arg(&name);
+    let fail = |msg: String| { let _ = fs::remove_file(&out); Err(msg) };
+    match run(&mut cmd, 3600) {
+        Ok((true, _, _)) => {}
+        Ok((false, _, err)) => return fail(format!("tar failed: {}", err.trim())),
+        Err(e) => return fail(e),
+    }
+
+    // Check: every tracked file and the git history are in the archive, no build output is.
+    let listing = match run(tar().arg("-tzf").arg(&out), 3600) {
+        Ok((true, o, _)) => o,
+        Ok((false, _, err)) => return fail(format!("could not read the archive back: {}", err.trim())),
+        Err(e) => return fail(e),
+    };
+    let entries: std::collections::HashSet<&str> = listing.lines().map(|l| l.trim_end_matches('/')).collect();
+    let tracked = git(path, &["ls-files", "-z"])?;
+    let missing: Vec<&str> = tracked.split('\0').filter(|f| !f.is_empty())
+        .filter(|f| !entries.contains(format!("{name}/{f}").as_str())).take(3).collect();
+    if !missing.is_empty() { return fail(format!("archive check failed, missing: {}", missing.join(", "))) }
+    if !entries.contains(format!("{name}/.git/HEAD").as_str()) { return fail("archive check failed: git history missing".into()) }
+    if let Some(e) = excluded.iter().find(|e| entries.contains(e.as_str())) { return fail(format!("archive check failed: {e} was not excluded")) }
+    Ok(out)
+}
+
+/// [`archive_to`], then move the repo folder to the trash. The archive stays if the move fails.
+pub fn archive(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let out = archive_to(path, dir)?;
+    trash::delete(path).map_err(|e| format!("archived to {}, but the repo folder was not moved to the trash \
+(too big for the Recycle Bin, or in use; Clean it first or close programs using it): {e}", out.display()))?;
+    Ok(out)
 }
 
 // ---- weekly reminder ----
@@ -564,6 +750,77 @@ mod tests {
         assert_eq!(a.last().unwrap(), r#""C:\Tools\loose-ends.exe" --remind 20 "D:\Dev""#);
         assert!(windows_reminder_args(Path::new(&"x".repeat(300)), 20, &[]).is_err());
         assert_eq!(cron_line(Path::new("/opt/le"), 5, &[PathBuf::from("/home/u/dev")]), "0 10 * * 1 DISPLAY=:0 '/opt/le' --remind 5 '/home/u/dev'");
+    }
+
+    #[test]
+    fn remote_urls_and_dates() {
+        let same = ["https://github.com/Sparkz400/Gemward.git", "git@github.com:Sparkz400/Gemward.git",
+            "ssh://git@github.com/Sparkz400/Gemward", "https://GitHub.com/Sparkz400/Gemward/"];
+        for u in same { assert_eq!(normalize_url(u), "github.com/sparkz400/gemward", "{u}"); }
+        assert_eq!(normalize_url(r"C:\repos\x.git"), "c:/repos/x");
+        assert_eq!(normalize_url("/srv/git/x.git/"), "/srv/git/x");
+        let (n, url) = parse_remotes("backup\t/b.git (fetch)\nbackup\t/b.git (push)\norigin\tgit@h:o/r.git (fetch)\norigin\tgit@h:o/r.git (push)\n");
+        assert_eq!((n, url.as_deref()), (2, Some("git@h:o/r.git")));
+        assert_eq!(parse_remotes(""), (0, None));
+        assert_eq!((civil(0), civil(20_000), civil(-1)), ((1970, 1, 1), (2024, 10, 4), (1969, 12, 31)));
+    }
+
+    #[test]
+    fn finds_projects_in_subfolders() {
+        let d = std::env::temp_dir().join(format!("loose-ends-manifests-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for f in ["Cargo.toml", "crates/a/Cargo.toml", "web/package.json", "web/node_modules/x/package.json",
+            "tools/app/app.sln", "tools/app/proj/proj.csproj", "vendor/clone/.git/HEAD", "vendor/clone/Cargo.toml",
+            "target/debug/Cargo.toml", ".hidden/package.json"] {
+            let p = d.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let found: Vec<(Eco, String)> = manifest_dirs(&d).into_iter()
+            .map(|(e, p)| (e, p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/"))).collect();
+        assert_eq!(found, [(Eco::Cargo, "".into()), (Eco::Dotnet, "tools/app".into()), (Eco::Npm, "web".into())]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn duplicate_clones_and_archive() {
+        let d = fixture("arch", &["a.txt", "src/b.rs", "target/debug/big"], "target/\n.env\n");
+        fs::write(d.join(".env"), "SECRET=1").unwrap();
+        let remote = d.with_extension("remote.git");
+        let other = d.with_extension("clone");
+        let out_dir = d.with_extension("archives");
+        for p in [&remote, &other, &out_dir] { let _ = fs::remove_dir_all(p); }
+        sh(&d, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
+
+        // Not pushed yet: refused, nothing written.
+        assert!(archive_to(&d, &out_dir).unwrap_err().contains("on no remote"));
+        sh(&d, &["push", "-q", "-u", "origin", "main"]);
+        sh(&d, &["clone", "-q", remote.to_str().unwrap(), other.to_str().unwrap()]);
+
+        let repos = scan(&[d.clone(), other.clone()]);
+        let a = repos.iter().find(|r| r.path == d).unwrap();
+        assert_eq!(a.clones, [other.clone()]);
+        assert!(a.state().contains("1 other clone"));
+
+        // A linked worktree blocks archiving, since moving the repo would break it.
+        let wt = d.with_extension("wt");
+        let _ = fs::remove_dir_all(&wt);
+        sh(&d, &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]);
+        assert!(archive_to(&d, &out_dir).unwrap_err().contains("worktrees"));
+        sh(&d, &["worktree", "remove", wt.to_str().unwrap()]);
+        sh(&d, &["branch", "-q", "-D", "side"]);
+
+        let out = archive_to(&d, &out_dir).unwrap();
+        let (_, listing, _) = run(tar().arg("-tzf").arg(&out), 60).unwrap();
+        let name = d.file_name().unwrap().to_string_lossy().into_owned();
+        for f in ["a.txt", "src/b.rs", ".env", ".git/HEAD"] {
+            assert!(listing.lines().any(|l| l == format!("{name}/{f}")), "{f} missing from archive");
+        }
+        assert!(!listing.contains(&format!("{name}/target")), "build output was archived");
+        assert!(d.exists(), "archive_to must leave the repo in place");
+        assert!(archive_to(&d, &out_dir).unwrap_err().contains("already exists"));
+        for p in [&d, &remote, &other, &out_dir] { let _ = fs::remove_dir_all(p); }
     }
 
     #[test]
@@ -663,6 +920,22 @@ mod tests {
         for p in [&d, &wt, &remote] {
             let _ = fs::remove_dir_all(p);
         }
+    }
+
+    /// Moves a tiny fixture repo to the real trash, so it is opt-in: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn archive_moves_repo_to_trash() {
+        let d = fixture("arch-trash", &["a.txt"], "");
+        let remote = d.with_extension("remote.git");
+        let out_dir = d.with_extension("archives");
+        for p in [&remote, &out_dir] { let _ = fs::remove_dir_all(p); }
+        sh(&d, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(&d, &["push", "-q", "-u", "origin", "main"]);
+        let out = archive(&d, &out_dir).unwrap();
+        assert!(out.exists() && !d.exists());
+        for p in [&remote, &out_dir] { let _ = fs::remove_dir_all(p); }
     }
 
     /// Moves a tiny fixture folder to the real trash, so it is opt-in: `cargo test -- --ignored`.

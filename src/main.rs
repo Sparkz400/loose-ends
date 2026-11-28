@@ -2,7 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use eframe::egui;
-use loose_ends::{Branch, Repo, clean, fmt_bytes, group_key, outdated, push, quiet, rebuild_hint, scan, status};
+use loose_ends::{Branch, DEPS_WARNING, Repo, archive, archive_blocker, clean, fmt_bytes, group_key, outdated, push, quiet, rebuild_hint, scan, status};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -50,6 +50,7 @@ enum Msg {
     Branches(PathBuf, Result<(Vec<Branch>, Option<String>), String>),
     Pushed(Repo, Vec<String>),
     Outdated(PathBuf, String),
+    Archived(PathBuf, Result<PathBuf, String>),
 }
 
 #[derive(PartialEq, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -76,6 +77,7 @@ struct App {
     busy: Option<String>,
     only_unfinished: bool,
     only_junk: bool,
+    only_clones: bool,
     stale_days: i64,
     sort: Sort,
     cleaning: Vec<CleanItem>,
@@ -85,6 +87,8 @@ struct App {
     remind_total: Option<u64>,
     remind_gb: u32,
     reminder_on: bool,
+    archive_dir: String,
+    archiving: Option<PathBuf>,
 }
 
 const SEP: &str = if cfg!(windows) { ";" } else { ":" };
@@ -104,6 +108,11 @@ impl App {
             stale_days: storage.and_then(|s| eframe::get_value(s, "stale_days")).unwrap_or(30),
             sort: storage.and_then(|s| eframe::get_value(s, "sort")).unwrap_or(Sort::Junk),
             remind_gb: storage.and_then(|s| eframe::get_value(s, "remind_gb")).unwrap_or(20),
+            archive_dir: get("archive_dir").unwrap_or_else(|| {
+                let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|_| ".".into());
+                PathBuf::from(home).join("loose-ends-archive").display().to_string()
+            }),
+            only_clones: false, archiving: None,
             roots, tx, rx, busy: None, only_unfinished: false, only_junk: false,
             cleaning: vec![], pushing: None, deps: HashMap::new(), status: String::new(),
             remind_total, reminder_on: reminder_exists(),
@@ -132,7 +141,7 @@ impl App {
             *r = fresh;
         }
         // Same rule as scan(): a worktree's shared stashes and unpushed commits show on its main repo's row.
-        loose_ends::link_worktrees(&mut self.repos);
+        loose_ends::link(&mut self.repos);
     }
 
     fn receive(&mut self) {
@@ -161,6 +170,12 @@ impl App {
                     self.replace(repo);
                 }
                 Msg::Outdated(repo, text) => { self.deps.insert(repo, text); }
+                Msg::Archived(repo, Ok(out)) => {
+                    self.repos.retain(|r| r.path != repo);
+                    loose_ends::link(&mut self.repos);
+                    self.status = format!("Archived to {}. The repo folder is in the trash.", out.display());
+                }
+                Msg::Archived(_, Err(e)) => self.status = e,
             }
         }
     }
@@ -174,7 +189,7 @@ impl App {
 
     fn sorted(&self) -> Vec<&Repo> {
         let mut shown: Vec<&Repo> = self.repos.iter()
-            .filter(|r| (!self.only_unfinished || r.unfinished()) && (!self.only_junk || r.junk_bytes() > 0))
+            .filter(|r| (!self.only_unfinished || r.unfinished()) && (!self.only_junk || r.junk_bytes() > 0) && (!self.only_clones || !r.clones.is_empty()))
             .collect();
         // Rank groups (a repo plus its worktrees) by their combined value, keep worktrees under their repo.
         let mut group_junk: HashMap<&Path, u64> = HashMap::new();
@@ -224,6 +239,7 @@ impl eframe::App for App {
         eframe::set_value(storage, "stale_days", &self.stale_days);
         eframe::set_value(storage, "sort", &self.sort);
         eframe::set_value(storage, "remind_gb", &self.remind_gb);
+        eframe::set_value(storage, "archive_dir", &self.archive_dir);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -261,6 +277,7 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.only_unfinished, "Only unfinished");
                 ui.checkbox(&mut self.only_junk, "Only with junk");
+                ui.checkbox(&mut self.only_clones, "Only duplicate clones");
                 ui.separator();
                 ui.label("Sort:");
                 ui.radio_value(&mut self.sort, Sort::Junk, "junk size");
@@ -282,6 +299,7 @@ impl eframe::App for App {
             let mut clicked_clean = None;
             let mut clicked_push = None;
             let mut clicked_deps = None;
+            let mut clicked_archive = None;
             let shown = self.sorted();
             egui::ScrollArea::vertical().max_height(ui.available_height() - 40.0).show(ui, |ui| {
                 egui::Grid::new("repos").striped(true).num_columns(7).show(ui, |ui| {
@@ -298,12 +316,16 @@ impl eframe::App for App {
                         ui.label(label).on_hover_text(hover);
                         ui.label(&r.branch);
                         let st = r.state();
-                        if r.error.is_some() {
-                            ui.colored_label(ui.visuals().error_fg_color, st);
+                        let state = if r.error.is_some() {
+                            ui.colored_label(ui.visuals().error_fg_color, st)
                         } else if r.unfinished() {
-                            ui.colored_label(ui.visuals().warn_fg_color, st);
+                            ui.colored_label(ui.visuals().warn_fg_color, st)
                         } else {
-                            ui.label(st);
+                            ui.label(st)
+                        };
+                        if !r.clones.is_empty() {
+                            let list = r.clones.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join("\n");
+                            state.on_hover_text(format!("Also cloned from {} at:\n{list}", r.origin.as_deref().unwrap_or("")));
                         }
                         let junk = ui.label(fmt_bytes(r.junk_bytes()));
                         if !r.junk.is_empty() {
@@ -317,7 +339,7 @@ impl eframe::App for App {
                             Some(t) => { ui.label(t.lines().next().unwrap_or("")).on_hover_text(t); }
                             None => {
                                 if ui.add_enabled(!busy, egui::Button::new("Check").small())
-                                    .on_hover_text("Looks for newer Cargo, npm and .NET packages. Needs the network; .NET restores packages (writes obj/).")
+                                    .on_hover_text(format!("Looks for newer Cargo, npm and .NET packages in this repo and its subfolders. {DEPS_WARNING}"))
                                     .clicked() { clicked_deps = Some(r.path.clone()); }
                             }
                         }
@@ -334,17 +356,25 @@ impl eframe::App for App {
                                 && ui.add_enabled(!busy, egui::Button::new("Push…")).on_hover_text("Choose branches to push (never forced)").clicked() {
                                 clicked_push = Some(r.path.clone());
                             }
+                            if r.main_repo.is_none() {
+                                let blocker = archive_blocker(r);
+                                let why = blocker.map_or("Pack it into the archive folder, check the archive, then move the repo to the trash".to_string(), |b| format!("Can't archive: {b}"));
+                                if ui.add_enabled(!busy && blocker.is_none(), egui::Button::new("Archive…")).on_hover_text(&why).on_disabled_hover_text(&why).clicked() {
+                                    clicked_archive = Some(r.path.clone());
+                                }
+                            }
                         });
                         ui.end_row();
                     }
                 });
             });
             if let Some(p) = clicked_clean { self.confirm_clean(vec![p]); }
+            if clicked_archive.is_some() { self.archiving = clicked_archive; }
             if let Some(p) = clicked_push { self.job("Reading branches…", move || Msg::Branches(p.clone(), loose_ends::branches(&p))); }
             if let Some(p) = clicked_deps {
                 self.job("Checking dependencies…", move || {
                     let res = outdated(&p);
-                    let text = if res.is_empty() { "no Cargo, npm or .NET project at the root".to_string() } else {
+                    let text = if res.is_empty() { "no Cargo, npm or .NET project found".to_string() } else {
                         res.into_iter().map(|(eco, r)| format!("{eco}: {}", r.unwrap_or_else(|e| format!("could not check: {e}")))).collect::<Vec<_>>().join("\n")
                     };
                     Msg::Outdated(p, text)
@@ -352,6 +382,10 @@ impl eframe::App for App {
             }
 
             ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Archive folder:");
+                ui.add(egui::TextEdit::singleline(&mut self.archive_dir).desired_width(420.0));
+            });
             ui.horizontal(|ui| {
                 ui.label("Weekly reminder (Mondays 10:00) when build output exceeds");
                 ui.add(egui::DragValue::new(&mut self.remind_gb).range(1..=10_000).suffix(" GB"));
@@ -375,6 +409,7 @@ impl eframe::App for App {
 
         self.clean_dialog(ui.ctx());
         self.push_dialog(ui.ctx());
+        self.archive_dialog(ui.ctx());
     }
 }
 
@@ -438,6 +473,29 @@ impl App {
             });
         } else if no || modal.should_close() {
             self.pushing = None;
+        }
+    }
+
+    fn archive_dialog(&mut self, ctx: &egui::Context) {
+        let Some(repo) = self.archiving.clone() else { return };
+        let Some(r) = self.repos.iter().find(|r| r.path == repo) else { self.archiving = None; return };
+        let name = r.name();
+        let target = PathBuf::from(&self.archive_dir).join(format!("{name}-<date>.tar.gz"));
+        let modal = egui::Modal::new(egui::Id::unique("archive")).show(ctx, |ui| {
+            ui.heading(format!("Archive {name}?"));
+            ui.label(format!("1. Packs the repo with its history, but without build folders, into\n    {}", target.display()));
+            ui.label("2. Checks that every tracked file and the git history are in the archive.");
+            ui.label(format!("3. Moves the repo folder, including {} of build output, to the trash.", fmt_bytes(r.junk_bytes())));
+            ui.weak("Everything in this repo is on a remote. Restore later with: tar -xzf <archive>");
+            ui.horizontal(|ui| (ui.button("Archive").clicked(), ui.button("Cancel").clicked())).inner
+        });
+        let (yes, no) = modal.inner;
+        if yes {
+            self.archiving = None;
+            let dir = PathBuf::from(&self.archive_dir);
+            self.job("Archiving…", move || Msg::Archived(repo.clone(), archive(&repo, &dir)));
+        } else if no || modal.should_close() {
+            self.archiving = None;
         }
     }
 }

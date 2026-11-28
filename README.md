@@ -13,12 +13,14 @@ For every repo below the folders you choose:
 - branch, changed and untracked files, commits not on any remote, stashes, and whether the branch is behind
 - how much space its build output takes, and what rebuilding it costs
 - linked **worktrees** grouped under their repo, with shared stashes and unpushed commits counted once
-- on request, outdated **Cargo**, **npm** and **.NET** dependencies
+- **duplicate clones**: repos cloned from the same remote (https, ssh and `git@host:` spellings count as the same)
+- on request, outdated **Cargo**, **npm** and **.NET** dependencies, in the repo and up to 4 folder levels below it
 
 ## What it can do
 
 - **Clean**: move chosen build folders to the trash (never a permanent delete). One repo at a time, or **Clean all stale** for repos with nothing unfinished and no commit for N days.
 - **Push**: push branches that are ahead, after a preview. Plain `git push`, never forced. Branches that diverged or whose upstream was deleted are skipped. Branches that don't exist on the remote yet start unticked.
+- **Archive**: for a repo whose work is all on a remote (no changes, untracked files, stashes, unpushed commits or linked worktrees), pack it into `<name>-<date>.tar.gz` in an archive folder, then move the repo folder to the trash. The archive holds the git history and every file except build output, including ignored files like `.env`. Before anything moves, the archive is read back and must contain every tracked file and the history. Restore with `tar -xzf`.
 - **Weekly reminder**: on Windows, a Task Scheduler task opens the window on Mondays if build output exceeds a threshold. On Linux the window shows a crontab line to add.
 
 ![Push dialog listing a new branch, unticked by default](docs/push-dialog.png)
@@ -39,7 +41,7 @@ Additional guards:
 - Symlinks and junctions are not followed when sizing (pnpm-style `node_modules`).
 - On Windows, a folder too big for the Recycle Bin is refused and reported, not deleted. This is the behaviour of the `trash` crate, not something tested here with a real oversized folder.
 
-loose-ends never fetches, and it doesn't take git's index lock, so it doesn't interfere with an open IDE. Each git call has a time limit: a repo that takes longer than 30 s (for example huge Git LFS files with a stale index) shows as an error row instead of stalling the scan.
+loose-ends never fetches, and it doesn't take git's index lock, so it doesn't interfere with an open IDE. It switches off `core.fsmonitor` on every git call, so a repo's own config can't make a scan run a program. Each git call has a time limit: a repo that takes longer than 30 s (for example huge Git LFS files with a stale index) shows as an error row instead of stalling the scan.
 
 ## Install
 
@@ -61,15 +63,25 @@ loose-ends ~/code ~/work        # window on these folders
 loose-ends-cli ~/code           # table
 loose-ends-cli --unfinished     # only repos with work that exists only here
 loose-ends-cli --stale 60       # only repos with nothing unfinished and no commit for 60 days
-loose-ends-cli --outdated       # also check dependencies (slow, needs the network)
+loose-ends-cli --duplicates     # only repos cloned from the same remote as another, with where
+loose-ends-cli --outdated       # also check dependencies (slow, needs the network; see below)
 ```
 
 Separate several folders in the window with `;` on Windows and `:` on Linux.
 
+### Dependency checks run project tooling
+
+Checking dependencies runs `cargo update --dry-run`, `npm outdated` and `dotnet list package --outdated` inside the repo.
+- The .NET check restores packages and evaluates the project files, which can run build logic from the repo.
+- Cargo and npm read the repo's own configuration. Cargo is pinned to the `stable` toolchain, so a repo's `rust-toolchain.toml` is ignored.
+
+Only check repos you trust. In the window it runs one repo at a time, when you click **Check**.
+
 ## Known limits
 
 - **Repos inside repos:** repos nested inside another repo's folder (other than worktrees and submodules) are not found.
-- **Dependency checks:** only manifests at the repo root are checked. The .NET check runs a restore, which writes to `obj/`.
+- **Dependency checks:** projects deeper than 4 folder levels are not found. npm workspaces may be reported once per package. The .NET check runs a restore, which writes to `obj/`.
+- **Archive:** a repo folder too big for the Recycle Bin is not moved. The archive stays, and the message says to Clean the repo first.
 - **Linux reminder:** the reminder is a crontab line you add yourself. Cron needs `DISPLAY` to open a window.
 - **No macOS support.**
 
