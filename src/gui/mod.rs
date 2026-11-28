@@ -17,4 +17,5 @@ pub mod stash;
 mod remotes;
 
 // [overview] module
+pub(crate) mod overview;
 
