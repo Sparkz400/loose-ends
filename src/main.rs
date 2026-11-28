@@ -29,6 +29,7 @@ fn main() -> eframe::Result {
             // `--backup DIR ROOTS...` is what the weekly backup task runs: back up, no window.
             let dir = PathBuf::from(args.next().unwrap_or_default());
             roots.extend(args.by_ref().map(PathBuf::from));
+            // shortcut: runs with the default settings, as there is no settings file yet; load it here once there is.
             std::process::exit(i32::from(loose_ends::scheduled_backup(&dir, &roots).is_err()));
         }
 
