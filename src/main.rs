@@ -29,9 +29,10 @@ fn main() -> eframe::Result {
             // `--backup DIR ROOTS...` is what the weekly backup task runs: back up, no window.
             let dir = PathBuf::from(args.next().unwrap_or_default());
             roots.extend(args.by_ref().map(PathBuf::from));
-            // Same ignore and build-folder rules as the window.
-            loose_ends::set_config(loose_ends::Config::load().0);
-            std::process::exit(i32::from(loose_ends::scheduled_backup(&dir, &roots).is_err()));
+            // Same ignore and build-folder rules as the window; nobody sees this run, so a broken settings file is reported in the folder.
+            let (cfg, settings_error) = loose_ends::Config::load();
+            loose_ends::set_config(cfg);
+            std::process::exit(i32::from(loose_ends::scheduled_backup(&dir, &roots, settings_error.as_deref()).is_err()));
         }
 
         // [settings] main args
