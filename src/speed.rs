@@ -48,7 +48,12 @@ fn tree(dir: &Path, root: bool, cfg: &Config, build: Option<&[Junk]>) -> u64 {
         }
         let p = e.path();
         if !m.is_dir() {
-            return hash((&p, m.modified().ok(), m.len()));
+            // git also reports a changed executable bit, which leaves the modified time alone.
+            #[cfg(unix)]
+            let mode = std::os::unix::fs::PermissionsExt::mode(&m.permissions());
+            #[cfg(not(unix))]
+            let mode = 0;
+            return hash((&p, m.modified().ok(), m.len(), mode));
         }
         // A folder counts by name only: its entries cover the rest, and NTFS updates a folder's time in its parent's listing late.
         let build_output = cfg.is_junk_name(&name.to_string_lossy()) && build.is_none_or(|b| b.iter().any(|j| j.path == p));
@@ -63,9 +68,10 @@ fn git_state(dir: &Path, cfg: &Config) -> u64 {
     let link = fs::read_to_string(&dot).ok();
     let git_dir = link.as_deref().and_then(|s| s.trim().strip_prefix("gitdir:")).map_or(dot, |g| dir.join(g.trim()));
     let common = fs::read_to_string(git_dir.join("commondir")).map_or_else(|_| git_dir.clone(), |c| git_dir.join(c.trim()));
-    let own = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD"].map(|f| stamp(&git_dir.join(f)));
+    // A repo with `--ref-format=reftable` keeps refs and their logs in reftable/, rewriting tables.list on each change.
+    let own = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD", "reftable/tables.list"].map(|f| stamp(&git_dir.join(f)));
     // Dropping an older stash only rewrites its log, so that counts too.
-    let shared = ["packed-refs", "config", "refs/stash", "logs/refs/stash", "info/exclude"].map(|f| stamp(&common.join(f)));
+    let shared = ["packed-refs", "config", "refs/stash", "logs/refs/stash", "info/exclude", "reftable/tables.list"].map(|f| stamp(&common.join(f)));
     // Nothing is left out of refs/: a branch may well be called `build`.
     hash((link, own, shared, tree(&common.join("refs"), true, cfg, Some(&[]))))
 }
@@ -107,7 +113,8 @@ fn reuse(prev: &Repo) -> Repo {
         r.error = Some(format!("git took longer than {} s at an earlier scan and nothing changed since, so it was not tried again. \
 More > Repair slow status fixes it.", crate::LOCAL_SECS));
     }
-    // Sizes are display-only and Clean reads them again. Ignored files' sizes stay right: all but build output in them is in the fingerprint.
+    // Sizes are display-only and Clean reads them again. Ignored files' sizes stay right, except where they hold build output
+    // or an independent clone, whose insides the fingerprint leaves out.
     // shortcut: a rebuild that changes nothing but build output keeps the old build folder size until anything else in the repo
     // changes; re-size `r.junk` here if that matters (measured: rescan of 12 repos with 183 GB of build output 1.8-2.4 s, 4.3-6.2 s re-sized).
     r
@@ -322,5 +329,33 @@ mod tests {
         assert_eq!(from_gix(&empty).unwrap(), (None, 1, Some(normalize_url(remote.to_str().unwrap())), 0));
         assert_eq!(from_gix(&lonely).unwrap().1, 0);
         for p in [&d, &remote, &backup, &other, &wt, &empty, &lonely] { let _ = fs::remove_dir_all(p); }
+    }
+
+    /// Refs in reftable files and sha256 objects: read like git does (gitoxide or the git fallback), and seen by the fingerprint.
+    #[test]
+    fn other_repo_formats_read_like_git() {
+        for (tag, format) in [("reftable", "--ref-format=reftable"), ("sha256", "--object-format=sha256")] {
+            let d = std::env::temp_dir().join(format!("loose-ends-speed-{tag}-{}", std::process::id()));
+            let remote = d.with_extension("remote.git");
+            for p in [&d, &remote] { let _ = fs::remove_dir_all(p); }
+            fs::create_dir_all(&d).unwrap();
+            sh(&d, &["init", "-q", format]);
+            sh(&d, &["init", "-q", "--bare", format, remote.to_str().unwrap()]);
+            sh(&d, &["commit", "-q", "--allow-empty", "-m", "a"]);
+            sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
+            sh(&d, &["push", "-q", "-u", "origin", "main"]);
+            sh(&d, &["commit", "-q", "--allow-empty", "-m", "b"]);
+            let h = history(&d);
+            assert_eq!(h, from_git(&d), "{tag}");
+            assert!(h.0.is_some() && h.1 == 1 && h.3 == 1, "{tag}: {h:?}");
+            let cfg = Config::default();
+            let fp = || fingerprint_with(&d, &cfg, Some(&[]));
+            for args in [&["branch", "x"][..], &["commit", "-q", "--allow-empty", "-m", "c"]] {
+                let before = fp();
+                sh(&d, args);
+                assert_ne!(fp(), before, "{tag}: {args:?}");
+            }
+            for p in [&d, &remote] { let _ = fs::remove_dir_all(p); }
+        }
     }
 }
