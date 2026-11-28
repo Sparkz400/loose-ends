@@ -59,6 +59,8 @@ impl App {
         let backups = Path::new(&self.archive_dir).join("stashes");
         let (mut pick, mut apply, mut drop) = (None, false, false);
         let modal = egui::Modal::new(egui::Id::unique("stashes")).show(ctx, |ui| {
+            // Each frame: the modal keeps its last size, which may no longer fit a window made smaller.
+            ui.set_max_width(ctx.content_rect().width() - 40.0);
             ui.heading(format!("Stashes of {}", file_name(&d.row)));
             if let Some(m) = &d.main {
                 ui.weak(format!("Shared with the main repo {}; Apply changes the files there.", m.display()));

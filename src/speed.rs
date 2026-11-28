@@ -8,6 +8,8 @@ use rayon::prelude::*;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::sync::Mutex;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -31,7 +33,8 @@ const MAX_DEPTH: u32 = 64;
 /// order does not matter. Leaves out `.git` and the inside of build folders: those in `build`, or with
 /// `None` every folder with a build-output name. `depth` is 0 for the folder the walk starts in. `refs`: a walk
 /// of a git dir's refs/, which holds no repo, so a `.git` there is just a name (else such files could loop).
-fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bool, refs: bool) -> u64 {
+/// `seen`: git dirs whose refs/ this fingerprint has walked already.
+fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bool, refs: bool, seen: &Mutex<HashSet<PathBuf>>) -> u64 {
     if depth > MAX_DEPTH {
         // Never the same twice, so such a repo is always read by git rather than reused.
         return hash(std::time::SystemTime::now());
@@ -44,7 +47,7 @@ fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bo
         // show in this repo's status. Telling an untracked clone apart needs the index, so its changes just cost a re-read.
         // Its build folders are not in `build`, and its status is never read: only names that are build output everywhere
         // are left out there (its tracked bin/ counts, so a .NET rebuild in it costs a re-read).
-        (own, nested) = (git_state(dir, cfg, depth), true);
+        (own, nested) = (git_state(dir, cfg, depth, seen), true);
     }
     // In parallel: a serial walk took 13 s on a repo with 300k files.
     entries.par_iter().map(|e| {
@@ -66,13 +69,13 @@ fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bo
         let name = name.to_string_lossy();
         let build_output = if nested { NESTED_JUNK.contains(&name.as_ref()) }
             else { cfg.is_junk_name(&name) && build.is_none_or(|b| b.iter().any(|j| j.path == p)) };
-        if build_output { hash((&p, crate::holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, depth + 1, cfg, build, nested, refs)) }
+        if build_output { hash((&p, crate::holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, depth + 1, cfg, build, nested, refs, seen)) }
     }).reduce(|| 0, u64::wrapping_add).wrapping_add(own)
 }
 
 /// What git keeps about a worktree's state: HEAD, index, refs, stashes, config, excludes.
 /// `depth` continues the walk's count: a `.git` file can point back at a folder the walk is already in.
-fn git_state(dir: &Path, cfg: &Config, depth: u32) -> u64 {
+fn git_state(dir: &Path, cfg: &Config, depth: u32, seen: &Mutex<HashSet<PathBuf>>) -> u64 {
     let dot = dir.join(".git");
     // In a linked worktree or submodule `.git` is a file naming the git dir, which shares refs and config via `commondir`.
     let link = fs::read_to_string(&dot).ok();
@@ -82,8 +85,14 @@ fn git_state(dir: &Path, cfg: &Config, depth: u32) -> u64 {
     let own = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD", "reftable/tables.list", "config.worktree"].map(|f| stamp(&git_dir.join(f)));
     // Dropping an older stash only rewrites its log, so that counts too.
     let shared = ["packed-refs", "config", "refs/stash", "logs/refs/stash", "info/exclude", "reftable/tables.list"].map(|f| stamp(&common.join(f)));
+    // Each git dir's refs/ once: many .git files can name the same one (worktrees do; an unpacked archive can hold
+    // thousands). Added, not hashed in, so the total doesn't depend on which of them got there first.
     // Nothing is left out of refs/: a branch may well be called `build`.
-    hash((link, own, shared, tree(&common.join("refs"), depth + 1, cfg, Some(&[]), false, true)))
+    // Walked under one spelling of the path, as the paths go into the hash.
+    let common = fs::canonicalize(&common).unwrap_or(common);
+    let first = seen.lock().is_ok_and(|mut s| s.insert(common.clone()));
+    let refs = if first { tree(&common.join("refs"), depth + 1, cfg, Some(&[]), false, true, seen) } else { 0 };
+    hash((link, own, shared)).wrapping_add(refs)
 }
 
 /// Hash of everything `status` depends on, never 0. `build`: the build folders git reported last
@@ -93,9 +102,10 @@ pub(crate) fn fingerprint_with(path: &Path, cfg: &Config, build: Option<&[Junk]>
     // shortcut: of the global git settings only the default config and ignore files count; a core.excludesFile elsewhere does not.
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let global = home.map(|h| [".gitconfig", ".config/git/config", ".config/git/ignore"].map(|f| stamp(&h.join(f))));
+    let seen = Mutex::new(HashSet::new());
     // shortcut: change is seen through modified times and sizes; an edit that keeps both (within the clock's resolution
     // on FAT drives, or a file still held open on NTFS) shows once anything else in the repo changes.
-    hash((env!("CARGO_PKG_VERSION"), &cfg.extra_junk, global, git_state(path, cfg, 0), tree(path, 0, cfg, build, false, false))).max(1)
+    hash((env!("CARGO_PKG_VERSION"), &cfg.extra_junk, global, git_state(path, cfg, 0, &seen), tree(path, 0, cfg, build, false, false, &seen))).max(1)
 }
 
 /// The row for `path`: the one from `previous` if its fingerprint is unchanged, else a fresh [`status`].
@@ -317,10 +327,15 @@ mod tests {
             fs::create_dir_all(d.join("evil").join("refs").join(x)).unwrap();
             fs::write(d.join("evil").join("refs").join(x).join(".git"), "gitdir: ../..\n").unwrap();
         }
+        // Many of them in one refs/: each would walk all the others again (2000 x 2000 folders).
+        for i in 0..2000 {
+            fs::create_dir_all(d.join("evil").join("refs").join(format!("y{i}"))).unwrap();
+            fs::write(d.join("evil").join("refs").join(format!("y{i}")).join(".git"), "gitdir: ../..\n").unwrap();
+        }
         let cfg = Config::default();
         let t = std::time::Instant::now();
         assert_eq!(fingerprint_with(&d, &cfg, Some(&[])), fingerprint_with(&d, &cfg, Some(&[])), "nothing changed");
-        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+        assert!(t.elapsed().as_secs() < 15, "{:?}", t.elapsed());
         let _ = fs::remove_dir_all(&d);
     }
 
