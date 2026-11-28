@@ -1,14 +1,14 @@
-<img src="assets/icon.png" alt="loose-ends icon: a loose thread with frayed ends" width="96" align="right">
+<img src="https://raw.githubusercontent.com/Sparkz400/loose-ends/main/assets/icon.png" alt="loose-ends icon: a loose thread with frayed ends" width="96" align="right">
 
 # loose-ends
 
 [![CI](https://github.com/Sparkz400/loose-ends/actions/workflows/ci.yml/badge.svg)](https://github.com/Sparkz400/loose-ends/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Sparkz400/loose-ends)](https://github.com/Sparkz400/loose-ends/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/Sparkz400/loose-ends/blob/main/LICENSE)
 
 Find the loose ends across all your git repos: uncommitted changes, commits that were never pushed, forgotten stashes, and the gigabytes of build output (`target/`, `node_modules/`, Unity `Library/`, …) sitting in projects you haven't touched in months.
 
-![loose-ends showing six repos with their state and reclaimable build output](docs/screenshot.png)
+![loose-ends on nine demo repos: search, selecting rows, a deleted remote, the stash viewer, the backup dialog, sorting and the disk overview](https://raw.githubusercontent.com/Sparkz400/loose-ends/main/docs/demo.gif)
 
 For Windows and Linux. One window app, one command-line tool, no installer.
 
@@ -38,7 +38,7 @@ For every repo below the folders you choose:
 - **Repair slow status**: a repo whose status times out (often large Git LFS files with outdated index entries) can let git re-check its files once and save the result, so later scans are fast.
 - **Weekly reminder**: on Windows, a Task Scheduler task opens the window on Mondays if build output exceeds a threshold. On Linux the window shows a crontab line to add.
 
-![Push dialog listing a new branch, unticked by default](docs/push-dialog.png)
+![Push dialog listing a new branch, unticked by default](https://raw.githubusercontent.com/Sparkz400/loose-ends/main/docs/push-dialog.png)
 
 ## How cleaning stays safe
 
@@ -61,14 +61,16 @@ loose-ends never fetches, and it doesn't take git's index lock, so it doesn't in
 
 ## Install
 
-Download the archive for your system from the [releases](../../releases), unpack it, and run `loose-ends` (window) or `loose-ends-cli` (table).
+Download the archive for your system from the [releases](https://github.com/Sparkz400/loose-ends/releases), unpack it, and run `loose-ends` (window) or `loose-ends-cli` (table).
 
-Or build it yourself with a current stable Rust. On Linux, install the windowing libraries first:
+Or install it with a current stable Rust. On Linux, install the windowing libraries first:
 
 ```sh
 sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
-cargo build --release
+cargo install loose-ends
 ```
+
+This puts both `loose-ends` and `loose-ends-cli` in `~/.cargo/bin`. To build from a clone instead, run `cargo build --release`.
 
 ## Usage
 
@@ -154,8 +156,8 @@ A weekly backup can run on Mondays at 10:05 and covers every repo below the scan
 
 ## Contributing
 
-Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md). Changes are listed in the [CHANGELOG](CHANGELOG.md).
+Issues and pull requests are welcome; see [CONTRIBUTING.md](https://github.com/Sparkz400/loose-ends/blob/main/CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](https://github.com/Sparkz400/loose-ends/blob/main/SECURITY.md). Changes are listed in the [CHANGELOG](https://github.com/Sparkz400/loose-ends/blob/main/CHANGELOG.md).
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](https://github.com/Sparkz400/loose-ends/blob/main/LICENSE).

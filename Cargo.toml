@@ -8,6 +8,8 @@ repository = "https://github.com/Sparkz400/loose-ends"
 readme = "README.md"
 keywords = ["git", "cleanup", "disk-space", "developer-tools", "repositories"]
 categories = ["command-line-utilities", "development-tools", "filesystem"]
+# README images load from GitHub; the crate needs only the icon files build.rs and the window embed.
+exclude = [".github/", "docs/", "assets/make_icon.py"]
 
 [dependencies]
 eframe = { version = "0.37", features = ["persistence"] }
