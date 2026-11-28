@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Last commit time, number of remotes, normalised origin URL, commits on no remote.
-type History = (Option<i64>, u32, Option<String>, u32);
+/// Last commit time, remote names, normalised origin URL, commits on no remote.
+type History = (Option<i64>, Vec<String>, Option<String>, u32);
 
 fn hash(v: impl Hash) -> u64 {
     let mut h = DefaultHasher::new();
@@ -141,17 +141,17 @@ fn from_gix(path: &Path) -> Result<History, Error> {
         None => None, // no commits yet
     };
     // As `git remote -v`: sorted by name, only remotes with a URL, origin or else the first one.
-    let (mut remotes, mut origin, mut first) = (0, None, None);
+    let (mut remotes, mut origin, mut first) = (Vec::new(), None, None);
     for name in repo.remote_names() {
         let name: &gix::bstr::BStr = name.as_ref();
         let Some(remote) = repo.try_find_remote(name) else { continue };
         let remote = remote?;
         let Some(url) = remote.url(gix::remote::Direction::Fetch).or(remote.url(gix::remote::Direction::Push)) else { continue };
-        remotes += 1;
+        remotes.push(name.to_string());
         let url = url.to_bstring().to_string();
         if name == "origin" { origin = Some(url) } else { first.get_or_insert(url); }
     }
-    let unpushed = if remotes == 0 { 0 } else {
+    let unpushed = if remotes.is_empty() { 0 } else {
         // `git rev-list --count --branches --not --remotes`
         let refs = repo.references()?;
         let ids = |it: gix::reference::iter::Iter<'_, '_>| -> Result<Vec<gix::ObjectId>, Error> {
@@ -166,11 +166,11 @@ fn from_gix(path: &Path) -> Result<History, Error> {
 fn from_git(path: &Path) -> History {
     // Fails on a repo with no commits yet, which leaves last_commit empty.
     let last = git(path, &["log", "-1", "--format=%ct"]).ok().and_then(|s| s.trim().parse().ok());
-    let (remotes, origin) = git(path, &["remote", "-v"]).map_or((0, None), |out| {
+    let (remotes, origin) = git(path, &["remote", "-v"]).map_or((Vec::new(), None), |out| {
         let (n, url) = parse_remotes(&out);
         (n, url.map(|u| normalize_url(&u)))
     });
-    let unpushed = if remotes == 0 { 0 } else {
+    let unpushed = if remotes.is_empty() { 0 } else {
         git(path, &["rev-list", "--count", "--branches", "--not", "--remotes"]).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
     };
     (last, remotes, origin, unpushed)
@@ -373,10 +373,10 @@ mod tests {
             assert_eq!(from_gix(p).unwrap(), from_git(p), "{}", p.display());
         }
         let (last, remotes, origin, unpushed) = from_gix(&d).unwrap();
-        assert!(last.is_some() && remotes == 2 && unpushed == 3);
+        assert!(last.is_some() && remotes == ["backup", "origin"] && unpushed == 3);
         assert_eq!(origin, Some(normalize_url(remote.to_str().unwrap())));
-        assert_eq!(from_gix(&empty).unwrap(), (None, 1, Some(normalize_url(remote.to_str().unwrap())), 0));
-        assert_eq!(from_gix(&lonely).unwrap().1, 0);
+        assert_eq!(from_gix(&empty).unwrap(), (None, vec!["origin".into()], Some(normalize_url(remote.to_str().unwrap())), 0));
+        assert!(from_gix(&lonely).unwrap().1.is_empty());
         for p in [&d, &remote, &backup, &other, &wt, &empty, &lonely] { let _ = fs::remove_dir_all(p); }
     }
 
@@ -396,7 +396,7 @@ mod tests {
             sh(&d, &["commit", "-q", "--allow-empty", "-m", "b"]);
             let h = history(&d);
             assert_eq!(h, from_git(&d), "{tag}");
-            assert!(h.0.is_some() && h.1 == 1 && h.3 == 1, "{tag}: {h:?}");
+            assert!(h.0.is_some() && h.1.len() == 1 && h.3 == 1, "{tag}: {h:?}");
             let cfg = Config::default();
             let fp = || fingerprint_with(&d, &cfg, Some(&[]));
             for args in [&["branch", "x"][..], &["commit", "-q", "--allow-empty", "-m", "c"]] {

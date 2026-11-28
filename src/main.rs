@@ -84,7 +84,7 @@ fn open_folder(p: &Path) {
 
 enum Msg {
     /// One repo read during a scan; the scan goes on.
-    Row(Repo),
+    Row(Box<Repo>),
     /// The scan finished; these are all repos it found.
     ScanDone(Vec<PathBuf>),
     /// Fresh rows after an action, plus any errors to show.
@@ -283,7 +283,7 @@ impl App {
         let previous = self.repos.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let found = scan_each_cached(&roots, &previous, |r| { let _ = tx.send(Msg::Row(r)); });
+            let found = scan_each_cached(&roots, &previous, |r| { let _ = tx.send(Msg::Row(Box::new(r))); });
             let _ = tx.send(Msg::ScanDone(found));
         });
         self.scanning = true;
@@ -315,7 +315,7 @@ impl App {
             match msg {
                 Msg::Row(r) => {
                     self.fresh.insert(r.path.clone());
-                    self.upsert(vec![r]);
+                    self.upsert(vec![*r]);
                 }
                 Msg::ScanDone(found) => {
                     self.repos.retain(|r| found.contains(&r.path));
