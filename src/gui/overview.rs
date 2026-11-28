@@ -11,12 +11,15 @@ const MAX_HISTORY: usize = 365;
 const DAY: i64 = 86_400;
 
 /// Totals after one completed scan.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot {
     pub at: i64,
     pub junk: u64,
     pub only_here: u64,
     pub repos: usize,
+    /// The folders that scan covered: totals of different folders don't belong on one line.
+    #[serde(default)]
+    pub roots: Vec<PathBuf>,
 }
 
 /// A repo plus its worktrees.
@@ -48,20 +51,27 @@ pub(crate) fn top_groups(repos: &[Repo], n: usize) -> Vec<Group> {
     v
 }
 
-pub(crate) fn snapshot(repos: &[Repo], at: i64) -> Snapshot {
-    Snapshot { at, junk: repos.iter().map(Repo::junk_bytes).sum(), only_here: repos.iter().map(only_here).sum(), repos: repos.len() }
+pub(crate) fn snapshot(repos: &[Repo], roots: &[PathBuf], at: i64) -> Snapshot {
+    Snapshot { at, junk: repos.iter().map(Repo::junk_bytes).sum(), only_here: repos.iter().map(only_here).sum(), repos: repos.len(), roots: roots.to_vec() }
 }
 
-/// At most one point per hour (a newer scan replaces it, as does one after the clock went back), and at most `MAX_HISTORY` points.
+/// At most one point per hour for the same folders (a newer scan replaces it, as does one after the clock went back), and at most `MAX_HISTORY` points.
+/// The newest scan always ends up last, so `h.last()` is the last scan.
 pub(crate) fn push_history(h: &mut Vec<Snapshot>, s: Snapshot) {
-    match h.last_mut() {
-        // shortcut: after the clock went back the replaced point can sit before older ones and the line runs backwards, sort or drop future points if users report it.
-        Some(last) if s.at - last.at < 3600 => *last = s,
-        _ => h.push(s),
+    // shortcut: after the clock went back the replaced point can sit before older ones and the line runs backwards, sort or drop future points if users report it.
+    if let Some(i) = h.iter().rposition(|p| p.roots == s.roots).filter(|&i| s.at - h[i].at < 3600) {
+        h.remove(i);
     }
+    h.push(s);
     if h.len() > MAX_HISTORY {
         h.drain(..h.len() - MAX_HISTORY);
     }
+}
+
+/// The points of the same folders as the newest scan, oldest first.
+pub(crate) fn latest_series(h: &[Snapshot]) -> Vec<Snapshot> {
+    let Some(last) = h.last() else { return vec![] };
+    h.iter().filter(|s| s.roots == last.roots).cloned().collect()
 }
 
 /// Axis ticks from 0 to at least `max` bytes, at most 5 intervals. Steps are 1, 2 or 5 × 10^k of the largest unit
@@ -200,9 +210,7 @@ pub(crate) fn line_chart(ui: &mut Ui, h: &[Snapshot], now: i64) {
 impl crate::App {
     /// Adds the totals of the scan that just finished to the history.
     pub(crate) fn record_overview(&mut self) {
-        // An empty scan almost always means a mistyped folder, not a disk without repos.
-        if self.repos.is_empty() { return; }
-        push_history(&mut self.overview_history, snapshot(&self.repos, self.scanned_at));
+        push_history(&mut self.overview_history, snapshot(&self.repos, &self.overview_roots, self.scanned_at));
     }
 
     pub(crate) fn overview_window(&mut self, ctx: &egui::Context) {
@@ -213,7 +221,11 @@ impl crate::App {
             bar_chart(ui, &top_groups(&self.repos, TOP));
             ui.add_space(16.0);
             ui.heading("Over time");
-            line_chart(ui, &self.overview_history, crate::now());
+            let h = latest_series(&self.overview_history);
+            if let Some(s) = h.last() {
+                ui.weak(format!("Scans of {}", s.roots.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
+            }
+            line_chart(ui, &h, crate::now());
         });
         self.overview_open = open;
     }
@@ -235,7 +247,11 @@ mod tests {
     }
 
     fn snap(at: i64) -> Snapshot {
-        Snapshot { at, junk: at as u64, only_here: 1, repos: 1 }
+        Snapshot { at, junk: at as u64, only_here: 1, repos: 1, roots: vec!["/code".into()] }
+    }
+
+    fn snap_of(root: &str, at: i64) -> Snapshot {
+        Snapshot { roots: vec![root.into()], ..snap(at) }
     }
 
     #[test]
@@ -252,7 +268,9 @@ mod tests {
         // /a and /c tie at 7 and stay in path order; /z has no build output.
         assert_eq!(got, [("/a", 7, 2, 2), ("/c", 7, 0, 1), ("/b", 5, 1, 1)]);
         assert_eq!(top_groups(&repos, 2).len(), 2);
-        assert_eq!(snapshot(&repos, 9), Snapshot { at: 9, junk: 19, only_here: 12, repos: 5 });
+        let roots = [PathBuf::from("/")];
+        assert_eq!(snapshot(&repos, &roots, 9), Snapshot { at: 9, junk: 19, only_here: 12, repos: 5, roots: roots.to_vec() });
+        assert_eq!(snapshot(&[], &roots, 9), Snapshot { at: 9, junk: 0, only_here: 0, repos: 0, roots: roots.to_vec() }, "a scan that finds nothing is a zero point");
     }
 
     #[test]
@@ -267,7 +285,23 @@ mod tests {
         assert_eq!(h, [snap(3599), snap(100)], "after the clock went back the history does not grow");
         let mut h: Vec<Snapshot> = (0..MAX_HISTORY as i64).map(|i| snap(i * DAY)).collect();
         push_history(&mut h, snap(400 * DAY));
-        assert_eq!((h.len(), h[0], *h.last().unwrap()), (MAX_HISTORY, snap(DAY), snap(400 * DAY)), "the oldest point goes");
+        assert_eq!((h.len(), &h[0], h.last()), (MAX_HISTORY, &snap(DAY), Some(&snap(400 * DAY))), "the oldest point goes");
+    }
+
+    #[test]
+    fn history_keeps_different_folders_apart() {
+        let mut h = vec![];
+        push_history(&mut h, snap_of("/code", 0));
+        push_history(&mut h, snap_of("/code/one", 10));
+        assert_eq!(h, [snap_of("/code", 0), snap_of("/code/one", 10)], "a scan of other folders does not replace the last point");
+        push_history(&mut h, snap_of("/code", 20));
+        assert_eq!(h, [snap_of("/code/one", 10), snap_of("/code", 20)], "the same folders within the hour replace their point, which moves to the end");
+
+        let old = Snapshot { roots: vec![], ..snap(5) };
+        let h = [old, snap_of("/code", 30), snap_of("/code/one", 40), snap_of("/code", 50)];
+        assert_eq!(latest_series(&h), [snap_of("/code", 30), snap_of("/code", 50)], "the line shows only the folders of the newest scan");
+        assert_eq!(latest_series(&h[..3]), [snap_of("/code/one", 40)]);
+        assert!(latest_series(&[]).is_empty());
     }
 
     #[test]
@@ -297,7 +331,8 @@ mod tests {
     fn charts_draw_empty_single_and_full_data_without_panicking() {
         let ctx = egui::Context::default();
         let groups = top_groups(&[repo("/a", None, 5 << 30, 1 << 20), repo("/b", None, 1, 0)], TOP);
-        let histories = [vec![], vec![snap(1000)], (0..40).map(|i| snap(i * DAY)).collect()];
+        let zeros = vec![Snapshot { junk: 0, only_here: 0, repos: 0, ..snap(0) }, Snapshot { junk: 0, only_here: 0, repos: 0, ..snap(DAY) }];
+        let histories = [vec![], vec![snap(1000)], zeros, (0..40).map(|i| snap(i * DAY)).collect()];
         let none: &[Group] = &[];
         for h in &histories {
             for g in [&groups[..], none] {
