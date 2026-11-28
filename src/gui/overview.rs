@@ -341,10 +341,12 @@ mod tests {
                     for _ in 0..2 {
                         let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), ..Default::default() };
                         if let Some(y) = y { input.events.push(egui::Event::PointerMoved(pos2(400.0, y))); }
-                        let _ = ctx.run_ui(input, |ui| {
+                        let mut out = ctx.run_ui(input, |ui| {
                             bar_chart(ui, g);
                             line_chart(ui, h, 40 * DAY);
                         });
+                        // No renderer takes the font atlas here; epaint's debug check panics on a delta dropped unapplied.
+                        out.textures_delta.clear();
                     }
                 }
             }

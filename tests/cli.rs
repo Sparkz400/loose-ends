@@ -37,3 +37,27 @@ fn stale_uses_per_folder_thresholds() {
     assert!(run(&[]).contains("\n0 repos,"));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// `--backup` packs only the repos the filters leave, like the table would list them.
+#[test]
+fn backup_takes_only_the_filtered_repos() {
+    let d = std::env::temp_dir().join(format!("loose-ends-cli-backup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let work = d.join("work");
+    git(&std::env::temp_dir(), &["init", "-q", "--bare", &d.join("remote.git").to_string_lossy()]);
+    for name in ["pushed", "local"] {
+        let repo = work.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        for (f, text) in [(".gitignore", ".env\n"), (".env", "S=1"), ("a.txt", "x")] { std::fs::write(repo.join(f), text).unwrap(); }
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "init"]);
+    }
+    // "local" has no remote, so it is unfinished; "pushed" is not.
+    git(&work.join("pushed"), &["remote", "add", "origin", &d.join("remote.git").to_string_lossy()]);
+    git(&work.join("pushed"), &["push", "-q", "origin", "main"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_loose-ends-cli")).args(["--no-config", "--unfinished", "--backup"]).arg(d.join("out")).arg(&work).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Backed up 1 file(s)"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&d);
+}

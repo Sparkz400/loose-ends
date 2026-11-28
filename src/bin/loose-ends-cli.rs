@@ -3,13 +3,16 @@ use std::path::PathBuf;
 
 const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build junk across your repos
 
-  loose-ends-cli [--unfinished] [--stale DAYS] [--duplicates] [--local] [--outdated] [PATHS...]   (default path: current folder)
+  loose-ends-cli [--unfinished] [--stale DAYS] [--duplicates] [--no-config] [--check-remotes]
+                 [--local] [--stashes] [--outdated] [--backup DIR] [PATHS...]   (default path: current folder)
 
-  --unfinished   only repos with changes, untracked files, unpushed commits or stashes
+  --unfinished   only repos with changes, untracked files, unpushed commits, stashes,
+                 or a remote --check-remotes found deleted
   --stale DAYS   only repos with nothing unfinished and no commit for DAYS days
                  (or the folder's own threshold from the settings)
   --no-config    ignore the settings file (%APPDATA%\\loose-ends\\config.ron on Windows,
-                 ~/.config/loose-ends/config.ron on Linux), which the window's Settings… edits
+                 $XDG_CONFIG_HOME/loose-ends/config.ron, usually ~/.config/..., on Linux),
+                 which the window's Settings… edits
   --duplicates   only repos cloned from the same remote as another repo, with where
   --check-remotes
                  ask every remote whether it still exists (git ls-remote), so a repo whose
@@ -21,7 +24,8 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
                  Slow and needs the network. The .NET check evaluates project files, which
                  can run build logic from the repo: only use it on folders of repos you trust.
   --backup DIR   pack the files that exist only on this disk (see --local), without build output,
-                 into DIR/loose-ends-backup-<date>.tar.gz. It holds secrets: store it safely.
+                 into DIR/loose-ends-backup-<date>.tar.gz, instead of printing the table. Takes the
+                 repos --unfinished, --stale and --duplicates leave. It holds secrets: store it safely.
 
 The window version is `loose-ends`. This tool only reads (--backup only writes its archive); cleaning, pushing and archiving happen in the window.";
 
@@ -76,7 +80,9 @@ fn main() {
 
     // Before filtering, so --unfinished includes repos whose remote is gone.
     if std::env::args().any(|a| a == "--check-remotes") { loose_ends::check_all_remotes(&mut repos) }
-    // [backup] after scan
+
+    repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(loose_ends::config().stale_days_for(&r.path, d))) && (!dupes || !r.clones.is_empty()));
+    // [backup] after the filters, which choose the repos
     if let Some(dir) = std::env::args().skip_while(|a| a != "--backup").nth(1) {
         let paths: Vec<PathBuf> = repos.iter().map(|r| r.path.clone()).collect();
         match loose_ends::backup_local_files(&paths, dir.as_ref()) {
@@ -84,8 +90,6 @@ fn main() {
             Err(e) => { eprintln!("backup failed: {e}"); std::process::exit(1); }
         }
     }
-
-    repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(loose_ends::config().stale_days_for(&r.path, d))) && (!dupes || !r.clones.is_empty()));
     repos.sort_by(|a, b| group_key(a).cmp(&group_key(b)));
     println!("{:<30} {:<20} {:<40} {:>10} {:>11}", "REPO", "BRANCH", "STATE", "JUNK", "LAST COMMIT");
     for r in &repos {
