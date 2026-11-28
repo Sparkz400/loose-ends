@@ -17,3 +17,6 @@ rayon = "1.12"
 ron = "0.12.3"
 serde = { version = "1", features = ["derive"] }
 trash = "5"
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
