@@ -18,6 +18,8 @@ mod speed;
 // [stash] modules
 
 // [remotes] modules
+mod remotes;
+pub use remotes::{RemoteHealth, carry_remote_health, check_all_remotes};
 
 // [settings] modules
 
@@ -80,6 +82,10 @@ pub struct Repo {
     // [stash] fields
 
     // [remotes] fields
+    /// Result of the last remote check, per remote name. Empty until the user asks (it needs the network).
+    pub remote_health: Vec<(String, RemoteHealth)>,
+    /// When that check ran, in seconds since 1970.
+    pub remotes_checked_at: Option<i64>,
 
 }
 
@@ -94,6 +100,7 @@ impl Repo {
     /// Work that exists only on this machine.
     pub fn local_only(&self) -> bool {
         self.stashes > 0 || (self.unpushed > 0 && self.remotes > 0) || (self.remotes == 0 && self.last_commit.is_some() && self.main_repo.is_none())
+            || self.remote_gone()
     }
     pub fn unfinished(&self) -> bool {
         self.dirty() || self.local_only()
@@ -125,6 +132,7 @@ impl Repo {
         if self.stashes > 0 { s.push(format!("{} stash", self.stashes)); }
         if !self.clones.is_empty() { s.push(format!("{} other clone(s)", self.clones.len())); }
         // [remotes] state text
+        s.extend(self.remote_health.iter().filter_map(|(n, h)| h.problem().map(|(what, _)| format!("remote '{n}' {what}"))));
 
         if s.is_empty() { "clean".into() } else { s.join(", ") }
     }
@@ -686,6 +694,8 @@ pub fn archive_blocker(r: &Repo) -> Option<&'static str> {
     if r.dirty() { return Some("has changed or untracked files") }
     if r.stashes > 0 { return Some("has stashes") }
     if r.remotes == 0 { return Some("has no remote") }
+    // shortcut: remote health comes only from the user's last check (`archive` gets it from the row), so a repo never checked archives as before; run check_remotes when Archive is confirmed if that matters.
+    if r.remote_gone() { return Some("a remote no longer exists, so commits that look pushed may be gone") }
     if r.unpushed > 0 { return Some("has commits that are on no remote") }
     if r.last_commit.is_none() { return Some("has no commits") }
     None
@@ -933,7 +943,12 @@ pub fn apply_cleanup(path: &Path, branches: &[String], worktrees: &[PathBuf]) ->
 }
 
 /// [`archive_to`], then move the repo folder to the trash. The archive stays if the move fails.
-pub fn archive(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+/// `last_check` is the window row's remote health: asking the remotes again would need the network,
+/// and the old answer can only add a refusal, never lift one.
+pub fn archive(path: &Path, dir: &Path, last_check: &[(String, RemoteHealth)]) -> Result<PathBuf, String> {
+    if let Some((n, _)) = last_check.iter().find(|h| matches!(h.1, RemoteHealth::NotFound(_))) {
+        return Err(format!("not archived: remote '{n}' no longer exists, so commits that look pushed may be gone"))
+    }
     let out = archive_to(path, dir)?;
     trash::delete(path).map_err(|e| format!("archived to {}, but the repo folder was not moved to the trash \
 (too big for the Recycle Bin, or in use; Clean it first or close programs using it): {e}", out.display()))?;
@@ -1303,7 +1318,7 @@ mod tests {
         sh(&d, &["init", "-q", "--bare", remote.to_str().unwrap()]);
         sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
         sh(&d, &["push", "-q", "-u", "origin", "main"]);
-        let out = archive(&d, &out_dir).unwrap();
+        let out = archive(&d, &out_dir, &[]).unwrap();
         assert!(out.exists() && !d.exists());
         for p in [&remote, &out_dir] { let _ = fs::remove_dir_all(p); }
     }

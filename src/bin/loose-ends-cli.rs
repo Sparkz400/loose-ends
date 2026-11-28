@@ -11,6 +11,9 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
   --no-config    ignore the settings file (%APPDATA%\\loose-ends\\config.ron on Windows,
                  ~/.config/loose-ends/config.ron on Linux), which the window's Settings… edits
   --duplicates   only repos cloned from the same remote as another repo, with where
+  --check-remotes
+                 ask every remote whether it still exists (git ls-remote), so a repo whose
+                 remote was deleted or moved stops looking pushed. Needs the network.
   --local        list ignored files that are not build output (.env, local databases):
                  git doesn't back them up, so they exist only on this disk
   --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
@@ -38,6 +41,7 @@ fn main() {
             // [stash] flags
 
             // [remotes] flags
+            "--check-remotes" => {} // read after the scan
 
             "--stale" => match args.next().and_then(|d| d.parse().ok()) {
                 Some(d) => stale = Some(d),
@@ -64,6 +68,8 @@ fn main() {
     let mut repos = scan(&roots);
     // [speed] after scan
 
+    // Before filtering, so --unfinished includes repos whose remote is gone.
+    if std::env::args().any(|a| a == "--check-remotes") { loose_ends::check_all_remotes(&mut repos) }
     // [backup] after scan
 
     repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(loose_ends::config().stale_days_for(&r.path, d))) && (!dupes || !r.clones.is_empty()));
@@ -83,6 +89,9 @@ fn main() {
 // [stash] per repo output
 
         // [remotes] per repo output
+        for (name, h) in &r.remote_health {
+            if let Some((what, msg)) = h.problem() { println!("    remote {name} {what}: {}", msg.lines().next().unwrap_or("")); }
+        }
 
         if deps {
             for (eco, res) in outdated(&r.path) {
