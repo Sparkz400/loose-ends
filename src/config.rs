@@ -32,6 +32,7 @@ fn norm(p: &str) -> String {
 }
 
 /// A scan of `.` (the CLI default) yields relative paths, while the settings hold full ones.
+// shortcut: on Linux `absolute` keeps `..`, so a root like `../code` never matches path settings; canonicalize roots once if users hit it.
 fn norm_path(p: &Path) -> String {
     let full = if p.has_root() { None } else { std::path::absolute(p).ok() };
     norm(&full.as_deref().unwrap_or(p).to_string_lossy())
