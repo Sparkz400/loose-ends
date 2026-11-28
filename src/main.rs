@@ -374,6 +374,7 @@ impl App {
             .filter(|r| (!self.only_unfinished || r.unfinished()) && (!self.only_junk || r.junk_bytes() > 0) && (!self.only_clones || !r.clones.is_empty()))
             .filter(|r| gui::navigation::matches_search(r, &self.search))
             .collect();
+        // Rank groups by their combined value, keep worktrees under their repo.
         gui::navigation::sort_rows(&mut shown, &self.repos, self.sort, self.sort_desc());
         shown
     }
