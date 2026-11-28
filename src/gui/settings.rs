@@ -72,8 +72,6 @@ impl crate::App {
             self.settings = None;
             self.config_error = c.save().err().map(|e| format!("Settings apply now but were not saved: {e}"));
             set_config(c);
-            // Old rows were read with the old settings; a scan that reuses rows must not keep them.
-            self.repos.clear();
             self.start_scan();
         } else if cancel || modal.should_close() {
             self.settings = None;

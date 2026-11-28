@@ -47,6 +47,7 @@ Additional guards:
 - Repos with changed or untracked files can't be cleaned.
 - Right before anything moves, git is asked again: the folder must still be ignored and the repo still clean. Nothing from the cache or the screen is trusted.
 - Inside a folder git ignores as a whole, only `target`, `node_modules`, `__pycache__` and `.venv` are taken. Nested repos are skipped.
+- A build-named folder that is a repo or directly holds one (a clone in an ignored `build/`) is never offered, and archives keep it: its commits may exist nowhere else.
 - Symlinks and junctions are not followed when sizing (pnpm-style `node_modules`).
 - On Windows, a folder too big for the Recycle Bin is refused and reported, not deleted. This is the behaviour of the `trash` crate, not something tested here with a real oversized folder.
 
@@ -84,7 +85,7 @@ Separate several folders in the window with `;` on Windows and `:` on Linux.
 **Settings…** in the window edits three lists. The window and `loose-ends-cli` both use them:
 
 - **Ignored folders** are never scanned. A full path skips that folder and everything below it. A plain name such as `vendor` skips every folder with that name.
-- **Extra build-folder names** count as build output on top of the built-in list, for example `out`. Like the built-in names, such a folder is offered for cleaning only when git ignores it as a whole. Names that usually hold source code (`src`, `lib`, `docs`, `include`, `app`) are allowed, with a warning.
+- **Extra build-folder names** count as build output on top of the built-in list, for example `out`. Like the built-in names, such a folder is offered for cleaning only when git ignores it as a whole, and archives leave it out. Unlike them, it doesn't stop the search for repos. Names that usually hold source code (`src`, `lib`, `docs`, `include`, `app`) are allowed, with a warning.
 - **Stale thresholds per folder**: repos below a folder count as stale after that many days (1 to 3650), instead of the window's "Stale after" setting or the CLI's `--stale DAYS`. The longest matching path wins.
 
 They are stored in `%APPDATA%\loose-ends\config.ron` on Windows, and in `$XDG_CONFIG_HOME/loose-ends/config.ron` (usually `~/.config/loose-ends/config.ron`) on Linux. You can also edit the file by hand. In RON a backslash must be doubled, so write Windows paths with forward slashes:
