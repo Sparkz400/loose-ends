@@ -3,7 +3,7 @@
 //! in-process with gitoxide instead of three git processes. Rows are for display only: every action
 //! asks git again before it acts.
 
-use crate::{Config, Junk, Repo, dir_size, git, normalize_url, parse_remotes, status};
+use crate::{Config, Junk, NESTED_JUNK, Repo, dir_size, git, normalize_url, parse_remotes, status};
 use rayon::prelude::*;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -24,18 +24,26 @@ fn stamp(p: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
     fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()))
 }
 
+/// Folder levels `tree` walks. Real trees stay far below; each level costs stack (a debug build overflowed near 250).
+const MAX_DEPTH: u32 = 64;
+
 /// One hash per entry below `dir` (path, and for files modified time and size), summed so the listing
 /// order does not matter. Leaves out `.git` and the inside of build folders: those in `build`, or with
-/// `None` every folder with a build-output name.
-fn tree(dir: &Path, root: bool, cfg: &Config, build: Option<&[Junk]>) -> u64 {
+/// `None` every folder with a build-output name. `depth` is 0 for the folder the walk starts in.
+fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bool) -> u64 {
+    if depth > MAX_DEPTH {
+        // Never the same twice, so such a repo is always read by git rather than reused.
+        return hash(std::time::SystemTime::now());
+    }
     let Ok(rd) = fs::read_dir(dir) else { return 0 };
     let entries: Vec<fs::DirEntry> = rd.flatten().collect();
-    let (mut own, mut build) = (0u64, build);
-    if !root && entries.iter().any(|e| e.file_name() == ".git") {
+    let (mut own, mut nested) = (0u64, nested);
+    if depth > 0 && entries.iter().any(|e| e.file_name() == ".git") {
         // A submodule, or a nested clone with its own `.git` folder: if this repo tracks it as a gitlink, its changes and commits
         // show in this repo's status. Telling an untracked clone apart needs the index, so its changes just cost a re-read.
-        // Its build folders are not in `build`.
-        (own, build) = (git_state(dir, cfg), None);
+        // Its build folders are not in `build`, and its status is never read: only names that are build output everywhere
+        // are left out there (its tracked bin/ counts, so a .NET rebuild in it costs a re-read).
+        (own, nested) = (git_state(dir, cfg), true);
     }
     // In parallel: a serial walk took 13 s on a repo with 300k files.
     entries.par_iter().map(|e| {
@@ -54,8 +62,10 @@ fn tree(dir: &Path, root: bool, cfg: &Config, build: Option<&[Junk]>) -> u64 {
             return hash((&p, m.modified().ok(), m.len(), mode));
         }
         // A folder counts by name only: its entries cover the rest, and NTFS updates a folder's time in its parent's listing late.
-        let build_output = cfg.is_junk_name(&name.to_string_lossy()) && build.is_none_or(|b| b.iter().any(|j| j.path == p));
-        if build_output { hash((&p, crate::holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, false, cfg, build)) }
+        let name = name.to_string_lossy();
+        let build_output = if nested { NESTED_JUNK.contains(&name.as_ref()) }
+            else { cfg.is_junk_name(&name) && build.is_none_or(|b| b.iter().any(|j| j.path == p)) };
+        if build_output { hash((&p, crate::holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, depth + 1, cfg, build, nested)) }
     }).reduce(|| 0, u64::wrapping_add).wrapping_add(own)
 }
 
@@ -67,11 +77,11 @@ fn git_state(dir: &Path, cfg: &Config) -> u64 {
     let git_dir = link.as_deref().and_then(|s| s.trim().strip_prefix("gitdir:")).map_or(dot, |g| dir.join(g.trim()));
     let common = fs::read_to_string(git_dir.join("commondir")).map_or_else(|_| git_dir.clone(), |c| git_dir.join(c.trim()));
     // A repo with `--ref-format=reftable` keeps refs and their logs in reftable/, rewriting tables.list on each change.
-    let own = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD", "reftable/tables.list"].map(|f| stamp(&git_dir.join(f)));
+    let own = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD", "reftable/tables.list", "config.worktree"].map(|f| stamp(&git_dir.join(f)));
     // Dropping an older stash only rewrites its log, so that counts too.
     let shared = ["packed-refs", "config", "refs/stash", "logs/refs/stash", "info/exclude", "reftable/tables.list"].map(|f| stamp(&common.join(f)));
-    // Nothing is left out of refs/: a branch may well be called `build`.
-    hash((link, own, shared, tree(&common.join("refs"), true, cfg, Some(&[]))))
+    // Nothing is left out of refs/: a branch may well be called `build`. A fresh depth: refs/ cannot hold a nested repo.
+    hash((link, own, shared, tree(&common.join("refs"), 0, cfg, Some(&[]), false)))
 }
 
 /// Hash of everything `status` depends on, never 0. `build`: the build folders git reported last
@@ -83,7 +93,7 @@ pub(crate) fn fingerprint_with(path: &Path, cfg: &Config, build: Option<&[Junk]>
     let global = home.map(|h| [".gitconfig", ".config/git/config", ".config/git/ignore"].map(|f| stamp(&h.join(f))));
     // shortcut: change is seen through modified times and sizes; an edit that keeps both (within the clock's resolution
     // on FAT drives, or a file still held open on NTFS) shows once anything else in the repo changes.
-    hash((env!("CARGO_PKG_VERSION"), &cfg.extra_junk, global, git_state(path, cfg), tree(path, true, cfg, build))).max(1)
+    hash((env!("CARGO_PKG_VERSION"), &cfg.extra_junk, global, git_state(path, cfg), tree(path, 0, cfg, build, false))).max(1)
 }
 
 /// The row for `path`: the one from `previous` if its fingerprint is unchanged, else a fresh [`status`].
@@ -215,6 +225,7 @@ mod tests {
         // A nested clone the parent tracks as a gitlink though it keeps its own `.git` folder: its changes show in the parent's status.
         let sub = d.join("sub");
         write(&d, "sub/s.txt", "s");
+        write(&d, "sub/bin/run.sh", "r");
         sh(&sub, &["init", "-q"]);
         sh(&sub, &["add", "."]);
         sh(&sub, &["commit", "-qm", "s"]);
@@ -232,6 +243,9 @@ mod tests {
             ("edit in a tracked bin/", &(|| write(&d, "bin/tool", "edited"))),
             ("edit in a tracked nested clone", &(|| write(&d, "sub/s.txt", "edited"))),
             ("commit in a tracked nested clone", &(|| sh(&sub, &["commit", "-qam", "s2"]))),
+            // Only names that are build output everywhere are left out inside a nested repo: its own status is never read.
+            ("edit in a tracked bin/ of a nested clone", &(|| write(&d, "sub/bin/run.sh", "edited"))),
+            ("new file in a nested clone's build/", &(|| write(&d, "sub/build/new.txt", "n"))),
             ("commit", &(|| { sh(&d, &["add", "-A"]); sh(&d, &["commit", "-qm", "c"]); })),
             ("new branch", &(|| sh(&d, &["branch", "feature"]))),
             ("stash", &(|| { write(&d, "a.txt", "wip"); sh(&d, &["stash", "-q"]); })),
@@ -243,6 +257,8 @@ mod tests {
                 sh(&d, &["fetch", "-q"]);
             })),
             ("config", &(|| sh(&d, &["config", "user.name", "someone"]))),
+            ("enable per-worktree config", &(|| sh(&d, &["config", "extensions.worktreeConfig", "true"]))),
+            ("per-worktree config", &(|| sh(&d, &["config", "--worktree", "status.showUntrackedFiles", "no"]))),
             // Such a folder is no longer build output, though the last row still lists it.
             ("build folder made a repo", &(|| sh(&d, &["init", "-q", "target"]))),
             ("build folder no longer a repo", &(|| fs::remove_dir_all(d.join("target/.git")).unwrap())),
@@ -268,6 +284,22 @@ mod tests {
         write(&d, "bin/tool", "again");
         assert_eq!(fingerprint_with(&d, &cfg, None), none);
         for p in [&d, &remote, &other] { let _ = fs::remove_dir_all(p); }
+    }
+
+    /// Deeper than any real tree (a crafted zip): the walk used to recurse until the stack overflowed, which
+    /// aborted every scan. Now it stops, and such a repo is read by git on every scan.
+    #[test]
+    fn a_very_deep_folder_never_overflows_and_is_never_reused() {
+        let d = fixture("deep");
+        let cfg = Config::default();
+        for top in [d.join("deep"), d.join(".git").join("refs").join("heads").join("deep")] {
+            let leaf = (0..1000).fold(top.clone(), |p, _| p.join("d"));
+            fs::create_dir_all(&leaf).unwrap();
+            fs::write(leaf.join("f"), "x").unwrap();
+            assert_ne!(fingerprint_with(&d, &cfg, Some(&[])), fingerprint_with(&d, &cfg, Some(&[])), "{}", top.display());
+            fs::remove_dir_all(&top).unwrap();
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
