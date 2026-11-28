@@ -8,14 +8,14 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
   --unfinished   only repos with changes, untracked files, unpushed commits or stashes
   --stale DAYS   only repos with nothing unfinished and no commit for DAYS days
                  (or the folder's own threshold from the settings)
+  --no-config    ignore the settings file (%APPDATA%\\loose-ends\\config.ron on Windows,
+                 ~/.config/loose-ends/config.ron on Linux), which the window's Settings… edits
   --duplicates   only repos cloned from the same remote as another repo, with where
   --local        list ignored files that are not build output (.env, local databases):
                  git doesn't back them up, so they exist only on this disk
   --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
                  Slow and needs the network. The .NET check evaluates project files, which
                  can run build logic from the repo: only use it on folders of repos you trust.
-  --no-config    ignore the settings file (%APPDATA%\\loose-ends\\config.ron on Windows,
-                 ~/.config/loose-ends/config.ron on Linux), which the window's Settings… edits
 
 The window version is `loose-ends`. This tool only reads; cleaning, pushing and archiving happen in the window.";
 

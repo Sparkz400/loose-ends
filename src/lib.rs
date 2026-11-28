@@ -179,7 +179,8 @@ fn walk(dir: &Path, cfg: &Config, out: &mut Vec<PathBuf>) {
         }
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || SKIP.contains(&name.as_ref()) || cfg.is_junk_name(&name) {
+        // Only built-in names prune the search: a name the user added (`app`, `out`) may be a repo or hold some.
+        if name.starts_with('.') || SKIP.contains(&name.as_ref()) || JUNK.contains(&name.as_ref()) {
             continue;
         }
         walk(&e.path(), cfg, out);
@@ -324,6 +325,11 @@ fn nested_junk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     }
 }
 
+// shortcut: looks one level down only; walk deeper if clones nested further inside build folders turn up.
+fn holds_repo(dir: &Path) -> bool {
+    dir.join(".git").exists() || fs::read_dir(dir).is_ok_and(|es| es.flatten().any(|e| e.path().join(".git").exists()))
+}
+
 /// Size on disk of a folder, without following symlinks or junctions (pnpm node_modules use them).
 pub fn dir_size(p: &Path) -> u64 {
     let Ok(m) = fs::symlink_metadata(p) else { return 0 };
@@ -355,8 +361,12 @@ fn local_files(repo: &Path, files: &[String], dirs: &[String], junk: &[Junk]) ->
 pub fn status(path: &Path) -> Repo {
     let mut r = match git(path, &["status", "--porcelain=v2", "--branch", "--show-stash", "--ignored", "-z"]) {
         Ok(out) => {
-            let s = parse_status(&out);
-            let mut dirs: Vec<PathBuf> = s.junk.iter().map(|rel| path.join(rel)).collect();
+            let mut s = parse_status(&out);
+            // A build-named folder that is or holds another repo (a clone in `deps/`) may hold the only copy
+            // of its commits: list it with the files only on this disk, never clean it or leave it out of an archive.
+            let (clones, junk): (Vec<String>, Vec<String>) = std::mem::take(&mut s.junk).into_iter().partition(|rel| holds_repo(&path.join(rel)));
+            s.ignored_dirs.extend(clones);
+            let mut dirs: Vec<PathBuf> = junk.iter().map(|rel| path.join(rel)).collect();
             for d in &s.ignored_dirs {
                 nested_junk(&path.join(d), 3, &mut dirs);
             }
@@ -1231,6 +1241,21 @@ mod tests {
         let (after, res) = clean(&d, &r.junk.iter().map(|j| j.path.clone()).collect::<Vec<_>>());
         assert!(res.unwrap_err().contains("untracked") && after.untracked == 1);
         assert!(d.join("target").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A build-folder name on a folder that is, or holds, a clone: Clean would trash its commits and
+    /// Archive would leave them out before trashing the repo.
+    #[test]
+    fn ignored_clones_are_never_junk() {
+        let d = fixture("clones", &["a.txt", "build/x.rs", "dist/dep/x.rs"], "build/\ndist/\n");
+        sh(&d.join("build"), &["init", "-q"]);
+        sh(&d.join("dist/dep"), &["init", "-q"]);
+        let r = status(&d);
+        assert!(r.junk.is_empty(), "{:?}", rel(&r));
+        let mut local: Vec<String> = r.local_files.iter().map(|j| j.path.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        local.sort();
+        assert_eq!(local, ["build", "dist"]);
         let _ = fs::remove_dir_all(&d);
     }
 

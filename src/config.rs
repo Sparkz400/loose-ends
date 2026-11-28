@@ -157,7 +157,7 @@ impl Config {
     pub fn warnings(&self) -> Vec<String> {
         const SOURCE: &[&str] = &["src", "lib", "docs", "include", "app"];
         self.extra_junk.iter().filter(|n| SOURCE.iter().any(|s| s.eq_ignore_ascii_case(n))).map(|n| {
-            format!("{n:?} usually holds source code. A repo that ignores a whole {n}/ folder gets it offered for cleaning.")
+            format!("{n:?} usually holds source code. A repo that ignores a whole {n}/ folder gets it offered for cleaning and left out of archives.")
         }).collect()
     }
 
@@ -269,7 +269,8 @@ mod tests {
         let found = |cfg: &Config| crate::find_repos_with(std::slice::from_ref(&d), cfg).iter()
             .map(|p| p.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/")).collect::<Vec<_>>();
         assert_eq!(found(&Config::default()), ["keep", "old/b", "out/c", "vendor/a"]);
-        assert_eq!(found(&c), ["keep"]);
+        // An extra build-folder name never hides repos: only built-in names stop the search.
+        assert_eq!(found(&c), ["keep", "out/c"]);
 
         // An extra name is build output only where git ignores the whole folder, like the built-in names.
         let out = "? out/new.txt\0! out/\0! gen/\0! target/\0! out.log\0";
