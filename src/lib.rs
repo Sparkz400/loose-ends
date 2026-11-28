@@ -317,7 +317,7 @@ fn nested_junk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
             continue;
         }
         let p = e.path();
-        if NESTED_JUNK.contains(&e.file_name().to_string_lossy().as_ref()) && !p.join(".git").exists() {
+        if NESTED_JUNK.contains(&e.file_name().to_string_lossy().as_ref()) && !holds_repo(&p) {
             out.push(p);
         } else {
             nested_junk(&p, depth - 1, out);
@@ -327,7 +327,8 @@ fn nested_junk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 
 // shortcut: looks one level down only; walk deeper if clones nested further inside build folders turn up.
 fn holds_repo(dir: &Path) -> bool {
-    dir.join(".git").exists() || fs::read_dir(dir).is_ok_and(|es| es.flatten().any(|e| e.path().join(".git").exists()))
+    // Linked children (npm link) are skipped: trashing the folder removes the link, not the repo behind it.
+    dir.join(".git").exists() || fs::read_dir(dir).is_ok_and(|es| es.flatten().any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.path().join(".git").exists()))
 }
 
 /// Size on disk of a folder, without following symlinks or junctions (pnpm node_modules use them).
@@ -1248,14 +1249,13 @@ mod tests {
     /// Archive would leave them out before trashing the repo.
     #[test]
     fn ignored_clones_are_never_junk() {
-        let d = fixture("clones", &["a.txt", "build/x.rs", "dist/dep/x.rs"], "build/\ndist/\n");
-        sh(&d.join("build"), &["init", "-q"]);
-        sh(&d.join("dist/dep"), &["init", "-q"]);
+        let d = fixture("clones", &["a.txt", "build/x.rs", "dist/dep/x.rs", "local/node_modules/dep/x.rs"], "build/\ndist/\nlocal/\n");
+        for repo in ["build", "dist/dep", "local/node_modules/dep"] { sh(&d.join(repo), &["init", "-q"]) }
         let r = status(&d);
         assert!(r.junk.is_empty(), "{:?}", rel(&r));
         let mut local: Vec<String> = r.local_files.iter().map(|j| j.path.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/")).collect();
         local.sort();
-        assert_eq!(local, ["build", "dist"]);
+        assert_eq!(local, ["build", "dist", "local"]);
         let _ = fs::remove_dir_all(&d);
     }
 
