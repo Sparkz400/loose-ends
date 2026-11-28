@@ -4,6 +4,11 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-28
+
+### Fixed
+- Tidy skipped a chosen worktree when its path was spelled differently from git's (for example a Windows 8.3 short name). Nothing wrong was removed; the worktree just stayed.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added
@@ -49,6 +54,7 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Added
 - First version: per-repo git state and reclaimable build output, clean to the trash.
 
-[Unreleased]: https://github.com/Sparkz400/loose-ends/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Sparkz400/loose-ends/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Sparkz400/loose-ends/commit/93c85b5
