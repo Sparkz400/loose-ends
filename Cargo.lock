@@ -1842,6 +1842,7 @@ version = "0.4.1"
 dependencies = [
  "eframe",
  "rayon",
+ "ron",
  "serde",
  "trash",
 ]

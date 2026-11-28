@@ -34,6 +34,7 @@ fn main() -> eframe::Result {
         }
     }
     if let Some(gb) = remind {
+        loose_ends::set_config(loose_ends::Config::load().0); // skip the same folders as the window
         let total: u64 = scan(&roots).iter().map(Repo::junk_bytes).sum();
         if total < gb << 30 {
             return Ok(()); // below the threshold: stay quiet
@@ -146,6 +147,10 @@ struct App {
     // [backup] fields
 
     // [settings] fields
+    /// The open Settings dialog: the settings being edited, and what the last Save refused.
+    settings: Option<(loose_ends::Config, Vec<String>)>,
+    /// The settings file could not be read or saved; shown in the toolbar until a Save works.
+    config_error: Option<String>,
 
     // [navigation] fields
 
@@ -185,6 +190,7 @@ impl App {
             // [backup] field init
 
             // [settings] field init
+            settings: None, config_error: None,
 
             // [navigation] field init
 
@@ -196,6 +202,9 @@ impl App {
 
         };
         // [settings] after load
+        let (cfg, err) = loose_ends::Config::load();
+        loose_ends::set_config(cfg);
+        app.config_error = err;
 
         // [overview] after load
 
@@ -452,6 +461,7 @@ impl eframe::App for App {
                 // [backup] toolbar buttons
 
                 // [settings] toolbar buttons
+                self.settings_button(ui, idle);
 
                 // [remotes] toolbar buttons
 
@@ -489,7 +499,8 @@ impl eframe::App for App {
                 ui.separator();
                 ui.label("Stale after");
                 ui.add(egui::DragValue::new(&mut self.stale_days).range(1..=3650).suffix(" days"));
-                let stale: Vec<&Repo> = self.repos.iter().filter(|r| r.stale(self.stale_days) && r.junk_bytes() > 0).collect();
+                let cfg = loose_ends::config();
+                let stale: Vec<&Repo> = self.repos.iter().filter(|r| r.stale(cfg.stale_days_for(&r.path, self.stale_days)) && r.junk_bytes() > 0).collect();
                 let size: u64 = stale.iter().map(|r| r.junk_bytes()).sum();
                 let label = format!("Clean all stale ({} repos, {})", stale.len(), fmt_bytes(size));
                 let paths: Vec<PathBuf> = stale.iter().map(|r| r.path.clone()).collect();
@@ -689,6 +700,7 @@ impl eframe::App for App {
         // [backup] dialogs and windows
 
         // [settings] dialogs and windows
+        self.settings_dialog(ui.ctx());
 
         // [navigation] dialogs and windows
 
