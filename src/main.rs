@@ -268,6 +268,8 @@ impl App {
                     self.scanned_at = now();
                     self.status = format!("{} repos", self.repos.len());
                     // [speed] after scan
+                    let unchanged = self.repos.iter().filter(|r| r.reused).count();
+                    if unchanged > 0 { self.status = format!("{} repos, {unchanged} unchanged", self.repos.len()); }
 
                     // [overview] after scan
 
