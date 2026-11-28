@@ -3,22 +3,25 @@ use std::path::PathBuf;
 
 const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build junk across your repos
 
-  loose-ends-cli [--unfinished] [--stale DAYS] [--outdated] [PATHS...]   (default path: current folder)
+  loose-ends-cli [--unfinished] [--stale DAYS] [--duplicates] [--outdated] [PATHS...]   (default path: current folder)
 
   --unfinished   only repos with changes, untracked files, unpushed commits or stashes
   --stale DAYS   only repos with nothing unfinished and no commit for DAYS days
-  --outdated     also check Cargo, npm and .NET dependencies (slow, needs the network;
-                 .NET restores packages, which writes obj/)
+  --duplicates   only repos cloned from the same remote as another repo, with where
+  --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
+                 Slow and needs the network. The .NET check evaluates project files, which
+                 can run build logic from the repo: only use it on folders of repos you trust.
 
-The window version is `loose-ends`. This tool only reads; cleaning and pushing happen in the window.";
+The window version is `loose-ends`. This tool only reads; cleaning, pushing and archiving happen in the window.";
 
 fn main() {
-    let (mut unfinished, mut stale, mut deps, mut roots) = (false, None::<i64>, false, Vec::new());
+    let (mut unfinished, mut stale, mut deps, mut dupes, mut roots) = (false, None::<i64>, false, false, Vec::new());
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--unfinished" => unfinished = true,
             "--outdated" => deps = true,
+            "--duplicates" => dupes = true,
             "--stale" => match args.next().and_then(|d| d.parse().ok()) {
                 Some(d) => stale = Some(d),
                 None => exit_usage("--stale needs a number of days"),
@@ -33,12 +36,15 @@ fn main() {
     }
 
     let mut repos = scan(&roots);
-    repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(d)));
+    repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(d)) && (!dupes || !r.clones.is_empty()));
     repos.sort_by(|a, b| group_key(a).cmp(&group_key(b)));
     println!("{:<30} {:<20} {:<40} {:>10} {:>11}", "REPO", "BRANCH", "STATE", "JUNK", "LAST COMMIT");
     for r in &repos {
         let name = if r.main_repo.is_some() { format!("  └ {}", r.name()) } else { r.name() };
         println!("{:<30} {:<20} {:<40} {:>10} {:>11}", name, r.branch, r.state(), fmt_bytes(r.junk_bytes()), r.idle_text());
+        if dupes {
+            for c in &r.clones { println!("    also cloned at {}", c.display()); }
+        }
         if deps {
             for (eco, res) in outdated(&r.path) {
                 println!("    {eco}: {}", res.unwrap_or_else(|e| format!("could not check: {e}")));
