@@ -618,6 +618,12 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// Names passed to tar must not look like options (a folder called `-x`) or contain glob characters,
+/// which would make an `--exclude` match more than the one build folder.
+fn tar_safe(name: &str) -> bool {
+    !name.starts_with('-') && !name.contains(['*', '?', '[', ']', '\\'])
+}
+
 /// Pack the repo (history, tracked and ignored files, but no build output) into
 /// `<dir>/<name>-<date>.tar.gz`, then check that every tracked file and the .git folder are in it.
 /// Leaves the repo untouched. Refuses repos with anything that is not on a remote.
@@ -639,9 +645,11 @@ pub fn archive_to(path: &Path, dir: &Path) -> Result<PathBuf, String> {
     let excluded: Vec<String> = fresh.junk.iter()
         .filter_map(|j| j.path.strip_prefix(path).ok())
         .map(|rel| format!("{name}/{}", rel.to_string_lossy().replace('\\', "/"))).collect();
+    if !tar_safe(&name) || !excluded.iter().all(|e| tar_safe(e)) {
+        return Err(format!("not archived: '{name}' or one of its build folders has a name tar would read as an option or a wildcard (leading '-', or * ? [ ] \\)"));
+    }
     let mut cmd = tar();
     cmd.arg("-C").arg(&parent).arg("-czf").arg(&out);
-    // shortcut: exclude patterns are globs, so a repo or folder name with * ? [ could match more; the check below catches a missing file.
     for e in &excluded { cmd.args(["--exclude", e]); }
     cmd.arg(&name);
     let fail = |msg: String| { let _ = fs::remove_file(&out); Err(msg) };
@@ -763,6 +771,8 @@ mod tests {
         assert_eq!((n, url.as_deref()), (2, Some("git@h:o/r.git")));
         assert_eq!(parse_remotes(""), (0, None));
         assert_eq!((civil(0), civil(20_000), civil(-1)), ((1970, 1, 1), (2024, 10, 4), (1969, 12, 31)));
+        assert!(tar_safe("my repo") && tar_safe("my repo/web/node_modules"));
+        for bad in ["-rf", "--to-command=x", "a*b", "a?", "[ab]", r"a\b"] { assert!(!tar_safe(bad), "{bad}"); }
     }
 
     #[test]
