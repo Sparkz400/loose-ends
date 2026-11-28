@@ -8,6 +8,7 @@
 // [navigation] module
 
 // [stash] module
+pub mod stash;
 
 // [remotes] module
 
