@@ -2,6 +2,7 @@
 //! Everything but the drop itself goes by commit hash, since `stash@{n}` shifts when stashes come and go.
 
 use crate::{civil, fmt_bytes, git, git_with_limit, now, quiet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -63,10 +64,26 @@ fn parse_stash_list(out: &str) -> Vec<Stash> {
 /// The repo's stashes with their file counts.
 pub fn stashes(path: &Path) -> Result<Vec<Stash>, String> {
     let mut list = list_raw(path)?;
+    let names = |o: Result<Vec<u8>, String>| o.unwrap_or_default().split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(<[u8]>::to_vec).collect::<HashSet<_>>();
     for s in &mut list {
-        s.files = stash_diff(path, &s.hash, &["--name-only"]).map_or(0, |o| o.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count());
+        s.files = names(stash_diff(path, &s.hash, &["--name-only"])).union(&names(staged_only(path, &s.hash, &["--name-only"]))).count();
     }
     Ok(list)
+}
+
+/// Paths changed between two commits, renames as both paths.
+fn changed(repo: &Path, from: &str, to: &str) -> Result<HashSet<String>, String> {
+    Ok(git(repo, &["diff", "--name-only", "-z", "--no-renames", from, to])?.split('\0').filter(|n| !n.is_empty()).map(String::from).collect())
+}
+
+/// The stash's staged changes (`<hash>^2`, the index) against its base, but only when its working-tree part lacks
+/// some of them (staged, then changed again or undone before stashing): `stash show` diffs only the working
+/// tree, so these would be in no preview, count or backup. Empty otherwise.
+fn staged_only(repo: &Path, hash: &str, opts: &[&str]) -> Result<Vec<u8>, String> {
+    let (base, index) = (format!("{hash}^1"), format!("{hash}^2"));
+    let staged = changed(repo, &base, &index)?;
+    if staged.is_empty() || staged.is_disjoint(&changed(repo, hash, &index)?) { return Ok(Vec::new()) }
+    git_bytes(repo, &[&["diff"][..], DIFF, opts, &[&base, &index]].concat())
 }
 
 /// Like `git()`, but the output as raw bytes, so a text file that is not UTF-8 reaches the backup unchanged.
@@ -99,7 +116,13 @@ fn stash_diff_old_git(repo: &Path, hash: &str, opts: &[&str]) -> Result<Vec<u8>,
 
 /// One stash as a patch to read, cut after about 256 KB.
 pub fn stash_patch(path: &Path, hash: &str) -> Result<String, String> {
-    Ok(preview(&stash_diff(path, hash, &["-p"])?, PREVIEW_BYTES))
+    let mut patch = stash_diff(path, hash, &["-p"])?;
+    let staged = staged_only(path, hash, &["-p"])?;
+    if !staged.is_empty() {
+        patch.extend_from_slice(b"\n# Staged when stashed, then changed again in the working tree. Apply restores the working tree above, `git stash apply --index` this too:\n\n");
+        patch.extend(staged);
+    }
+    Ok(preview(&patch, PREVIEW_BYTES))
 }
 
 /// The patch up to `max` bytes, cut at a line end, saying so when something was left out.
@@ -120,13 +143,22 @@ pub fn apply_stash(path: &Path, hash: &str) -> Result<(), String> {
     if !git(&repo, &["status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty() {
         return Err("not applied: the repo has changed or untracked files; commit or stash them first".into());
     }
+    let theirs = |f: &str| Err(format!("not applied: {f} exists, and the stash holds its own copy of it; move yours away first"));
+    // git's merge overwrites an ignored file in place where the stash adds or edits a file that HEAD no longer tracks
+    // (an ignored notes.md, a config.json untracked since), and status shows no ignored files. The tree is clean, so
+    // the index is HEAD.
+    let tracked = git(&repo, &["ls-files", "-z"])?;
+    let tracked: HashSet<&str> = tracked.split('\0').collect();
+    if let Some(f) = changed(&repo, &format!("{hash}^1"), hash)?.into_iter().find(|f| !tracked.contains(f.as_str()) && fs::symlink_metadata(repo.join(f)).is_ok()) {
+        return theirs(&f);
+    }
     // git restores the stash's untracked (or ignored) files after the tracked changes and stops at one that
-    // exists, such as an ignored .env made since: the tree would be half applied. Status shows no ignored files.
+    // exists, such as an ignored .env made since: the tree would be half applied.
     let untracked = format!("{hash}^3");
     if git(&repo, &["rev-parse", "--verify", "-q", &untracked]).is_ok() {
         let names = git(&repo, &["ls-tree", "-r", "--name-only", "-z", &untracked])?;
         if let Some(f) = names.split('\0').find(|f| !f.is_empty() && fs::symlink_metadata(repo.join(f)).is_ok()) {
-            return Err(format!("not applied: {f} exists, and the stash holds its own copy of it; move yours away first"));
+            return theirs(f);
         }
     }
     // A long limit: stopping git halfway would leave a half-applied tree (large LFS files can take minutes).
@@ -141,7 +173,8 @@ pub fn apply_stash(path: &Path, hash: &str) -> Result<(), String> {
 }
 
 /// Drop `stash@{index}`, but first write `<dir>/stashes/<repo>-stash-<YYYY-MM-DD-HHMM>-<index>.patch`
-/// (UTC): the whole patch under a header with the command that brings the stash back.
+/// (UTC): the whole patch under a header with the command that brings the stash back, plus
+/// `….staged.patch` when the staged changes differ (see `staged_only`).
 /// Refuses unless `stash@{index}` is still `hash`. Returns the backup's path.
 pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<PathBuf, String> {
     // Named after the main worktree, which outlives a linked one that Tidy may remove; a bare repo's stash
@@ -153,6 +186,7 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
     // By hash for the message; whether it still sits at `index` is checked right before the drop.
     let Some(s) = list.iter().find(|s| s.hash == hash) else { return moved() };
     let patch = stash_diff(&repo, hash, &["-p", "--binary"])?;
+    let staged = staged_only(&repo, hash, &["-p", "--binary"])?;
 
     let folder = std::path::absolute(dir).map_err(|e| e.to_string())?.join("stashes");
     fs::create_dir_all(&folder).map_err(|e| format!("not dropped: backup folder {}: {e}", folder.display()))?;
@@ -160,34 +194,67 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
     let t = now();
     let (y, m, d) = civil(t.div_euclid(86_400));
     let stamp = format!("{y:04}-{m:02}-{d:02}-{:02}{:02}", t.rem_euclid(86_400) / 3600, t.rem_euclid(3600) / 60);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600); // it can hold stashed .env files and keys
     // Never overwrite an earlier backup: dropping stash@{0} twice in a minute gives the same name.
     let mut k = 1;
     let (mut f, out) = loop {
         let suffix = if k == 1 { String::new() } else { format!("-{k}") };
         let p = folder.join(format!("{name}-stash-{stamp}-{index}{suffix}.patch"));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+        match opts.open(&p) {
             Ok(f) => break (f, p),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => k += 1,
             Err(e) => return Err(format!("not dropped: could not write the backup {}: {e}", p.display())),
         }
     };
+    let staged_file = out.with_extension("staged.patch");
+    let failed = |e: std::io::Error| {
+        for p in [&out, &staged_file] { let _ = fs::remove_file(p); }
+        Err(format!("not dropped: could not write the backup {}: {e}", out.display()))
+    };
     // The message can hold someone else's commit subject; shells expand these inside double quotes.
     let quoted = s.message.replace(['"', '`', '$', '\\'], "'");
+    // Double quotes work in cmd, PowerShell and sh, but PowerShell and sh still expand $ and ` in them (sh also \ before those).
+    let paste = |p: &Path, what: &str| Some(p.display().to_string()).filter(|s| !s.contains(['"', '`', '$']) && (cfg!(windows) || !s.contains('\\'))).unwrap_or_else(|| format!("<{what}>"));
+    let (repo_q, file_q, staged_q) = (paste(&repo, "the repo folder"), paste(&out, "this file"), paste(&staged_file, "that file"));
+    let also = if staged.is_empty() { String::new() } else {
+        format!("# Its staged changes differ from these; they are in {}, to apply with\n#   git -C \"{repo_q}\" apply --index \"{staged_q}\"\n", staged_file.display())
+    };
     let header = format!("# Backup of a stash that loose-ends dropped from {repo}\n# It was {at}: {msg}\n# Commit {hash}, made {date}\n#\n\
 # Bring the stash back (works until git's garbage collection removes the commit, usually weeks):\n\
-#   git -C \"{repo}\" stash store -m \"{quoted}\" {hash}\n# Or apply the changes below to the files:\n#   git -C \"{repo}\" apply \"{file}\"\n\n",
-        repo = repo.display(), msg = s.message, date = s.date(), file = out.display());
+#   git -C \"{repo_q}\" stash store -m \"{quoted}\" {hash}\n# Or apply the changes below to the files:\n#   git -C \"{repo_q}\" apply \"{file_q}\"\n{also}\n",
+        repo = repo.display(), msg = s.message, date = s.date());
     if let Err(e) = f.write_all(header.as_bytes()).and_then(|()| f.write_all(&patch)).and_then(|()| f.sync_all()) {
-        let _ = fs::remove_file(&out);
-        return Err(format!("not dropped: could not write the backup {}: {e}", out.display()));
+        return failed(e);
+    }
+    if !staged.is_empty() {
+        let head = format!("# The staged changes of the stash backed up in {}, against the commit it was made on.\n\n", out.display());
+        if let Err(e) = opts.open(&staged_file).and_then(|mut f| f.write_all(head.as_bytes()).and_then(|()| f.write_all(&staged)).and_then(|()| f.sync_all())) {
+            return failed(e);
+        }
     }
     // git drops by index only, and indices shift when stashes come and go: check right before.
     if !git(&repo, &["rev-parse", "--verify", "-q", &at]).is_ok_and(|h| h.trim() == hash) {
-        let _ = fs::remove_file(&out);
+        for p in [&out, &staged_file] { let _ = fs::remove_file(p); }
         return moved();
     }
-    git(&repo, &["stash", "drop", "-q", &at]).map_err(|e| format!("not dropped: {e} (the backup is in {})", out.display()))?;
+    drop_at(&repo, &at, hash).map_err(|e| format!("not dropped: {e} (the backup is in {})", out.display()))?;
     Ok(out)
+}
+
+/// `git stash drop <at>`. A stash made between the check above and here would have been dropped instead:
+/// git names the commit it dropped, so that one is put back.
+fn drop_at(repo: &Path, at: &str, hash: &str) -> Result<(), String> {
+    // "Dropped refs/stash@{0} (<hash>)", in the user's language: only the hash is read.
+    let out = git(repo, &["stash", "drop", at])?;
+    let Some(other) = out.split(|c: char| !c.is_ascii_hexdigit()).find(|w| w.len() >= 40 && *w != hash) else { return Ok(()) };
+    let msg = git(repo, &["log", "-1", "--format=%s", other]).unwrap_or_default();
+    match git(repo, &["stash", "store", "-m", msg.trim(), other]) {
+        Ok(_) => Err(format!("{at} became another stash just now (a stash was made meanwhile); that one was put back as stash@{{0}}")),
+        Err(e) => Err(format!("{at} became another stash just now, which was dropped and could not be put back ({e}); bring it back with git stash store {other}")),
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +393,90 @@ mod tests {
         let d = std::env::temp_dir().join(format!("loose-ends-stash-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    /// git's merge overwrites ignored files in place, and status shows none: Apply must refuse.
+    #[test]
+    fn apply_never_overwrites_an_ignored_file() {
+        let d = fixture("ignored");
+        repo(&d);
+        // A file the stash adds, which is ignored now and which the user made again.
+        write(&d, "notes.md", "stashed\n");
+        sh(&d, &["add", "notes.md"]);
+        sh(&d, &["stash", "push", "-q", "-m", "new file"]);
+        write(&d, ".git/info/exclude", "notes.md\n");
+        write(&d, "notes.md", "mine\n");
+        let new = stashes(&d).unwrap()[0].hash.clone();
+        assert!(apply_stash(&d, &new).unwrap_err().contains("notes.md exists"));
+        assert_eq!(read(d.join("notes.md")), "mine\n");
+        // A tracked file the stash edits, untracked and ignored since, the user keeping a local copy.
+        write(&d, "config.json", "shared\n");
+        sh(&d, &["add", "config.json"]);
+        sh(&d, &["commit", "-qm", "config"]);
+        write(&d, "config.json", "stash edit\n");
+        sh(&d, &["stash", "push", "-q", "-m", "edit"]);
+        sh(&d, &["rm", "-q", "--cached", "config.json"]);
+        write(&d, ".gitignore", "config.json\n");
+        sh(&d, &["add", ".gitignore"]);
+        sh(&d, &["commit", "-qm", "untrack config"]);
+        write(&d, "config.json", "mine\n");
+        let edit = stashes(&d).unwrap()[0].hash.clone();
+        assert!(apply_stash(&d, &edit).unwrap_err().contains("config.json exists"));
+        assert_eq!(read(d.join("config.json")), "mine\n");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// Staged, then undone in the working tree before stashing: `stash show` leaves it out.
+    #[test]
+    fn staged_only_changes_are_counted_shown_and_backed_up() {
+        let d = fixture("staged");
+        repo(&d);
+        write(&d, "a.txt", "STAGED VERSION\n");
+        sh(&d, &["add", "a.txt"]);
+        write(&d, "a.txt", "x\n");
+        sh(&d, &["stash", "push", "-q", "-m", "staged only"]);
+        let l = stashes(&d).unwrap();
+        assert_eq!(l[0].files, 1);
+        assert!(stash_patch(&d, &l[0].hash).unwrap().contains("+STAGED VERSION"));
+        let backup = drop_stash(&d, 0, &l[0].hash, &d.with_extension("backups")).unwrap();
+        let staged = backup.with_extension("staged.patch");
+        assert!(read(backup).contains(&*staged.file_name().unwrap().to_string_lossy()));
+        assert!(read(staged.clone()).contains("+STAGED VERSION"));
+        sh(&d, &["apply", "--check", "--cached", staged.to_str().unwrap()]);
+        for p in [d.clone(), d.with_extension("backups")] { let _ = fs::remove_dir_all(p); }
+    }
+
+    /// A folder named like a shell command: the commands in the backup must not run it when pasted.
+    #[test]
+    fn backup_commands_never_carry_a_path_a_shell_would_expand() {
+        let d = fixture("shell").join("x$(touch PWNED)");
+        repo(&d);
+        write(&d, "a.txt", "y\n");
+        sh(&d, &["stash", "push", "-q", "-m", "m"]);
+        let hash = stashes(&d).unwrap()[0].hash.clone();
+        let text = read(drop_stash(&d, 0, &hash, &d.join("..").join("backups")).unwrap());
+        let commands: Vec<&str> = text.lines().filter(|l| l.starts_with("#   git ")).collect();
+        assert!(commands.len() == 2 && commands.iter().all(|l| !l.contains('$')), "{text}");
+        assert!(text.contains(&format!("stash store -m \"On main: m\" {hash}")), "{text}");
+        let _ = fs::remove_dir_all(d.parent().unwrap());
+    }
+
+    #[test]
+    fn a_stash_made_right_before_the_drop_is_put_back() {
+        let d = fixture("race");
+        repo(&d);
+        for m in ["one", "two"] {
+            write(&d, "a.txt", &format!("{m}\n"));
+            sh(&d, &["stash", "push", "-q", "-m", m]);
+        }
+        let hashes = || stashes(&d).unwrap().into_iter().map(|s| (s.hash, s.message)).collect::<Vec<_>>();
+        let before = hashes();
+        // As if "two" was pushed after drop_stash had checked that stash@{0} was "one".
+        assert!(drop_at(&d, "stash@{0}", &before[1].0).unwrap_err().contains("put back"));
+        assert_eq!(hashes(), before);
+        drop_at(&d, "stash@{1}", &before[1].0).unwrap();
+        assert_eq!(hashes(), &before[..1]);
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

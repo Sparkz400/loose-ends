@@ -98,7 +98,7 @@ impl App {
             } else {
                 ui.horizontal(|ui| {
                     apply = ui.add_enabled(idle, egui::Button::new("Apply"))
-                        .on_hover_text("git stash apply. Needs a working tree without changed or untracked files. The stash is kept.").clicked();
+                        .on_hover_text("git stash apply. Needs a working tree without changed or untracked files, and never overwrites a file git ignores. The stash is kept.").clicked();
                     if ui.add_enabled(idle, egui::Button::new("Drop…")).on_hover_text("Delete the stash, after saving a backup").clicked() {
                         d.confirm_drop = true;
                     }
