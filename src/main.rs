@@ -185,6 +185,11 @@ struct App {
     only_remote_problems: bool,
 
     // [overview] fields
+    overview_open: bool,
+    /// The folders the running (or last) scan covers, frozen while it runs because the Folders field stays editable.
+    overview_roots: Vec<PathBuf>,
+    /// Totals after each scan, oldest first, for the "Disk overview" line chart.
+    overview_history: Vec<gui::overview::Snapshot>,
 
 }
 
@@ -231,6 +236,9 @@ impl App {
             only_remote_problems: false,
 
             // [overview] field init
+            overview_open: false,
+            overview_roots: vec![],
+            overview_history: storage.and_then(|s| eframe::get_value(s, "overview_history")).unwrap_or_default(),
 
         };
         // [settings] after load
@@ -239,6 +247,7 @@ impl App {
         app.config_error = err;
 
         // [overview] after load
+        app.overview_roots = app.root_paths();
 
 
         app.start_scan();
@@ -305,6 +314,7 @@ impl App {
                     if unchanged > 0 { self.status = format!("{} repos, {unchanged} unchanged", self.repos.len()); }
 
                     // [overview] after scan
+                    self.record_overview();
 
 
                 }
@@ -464,6 +474,7 @@ impl eframe::App for App {
         // [remotes] save
 
         // [overview] save
+        eframe::set_value(storage, "overview_history", &self.overview_history);
 
     }
 
@@ -509,6 +520,11 @@ impl eframe::App for App {
                     .clicked() { self.check_remotes(checkable); }
 
                 // [overview] toolbar buttons
+                // shortcut: code that edits the folders and starts a scan in one frame tags that scan with the old folders, capture them in start_scan if a feature does that.
+                if !self.scanning { self.overview_roots = self.root_paths(); }
+                if ui.button("Overview…").on_hover_text("Which repos hold the build output, and how the total changed over time").clicked() {
+                    self.overview_open = true;
+                }
 
 
                 if self.scanning {
@@ -770,6 +786,7 @@ impl eframe::App for App {
         // [remotes] dialogs and windows
 
         // [overview] dialogs and windows
+        self.overview_window(ui.ctx());
 
     }
 }
