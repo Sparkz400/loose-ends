@@ -3,11 +3,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        // shortcut: needs rc.exe from the Windows SDK (MSVC builds have it) or windres for -gnu,
-        // commit a prebuilt .res if a supported setup lacks both
-        winresource::WindowsResource::new()
-            .set_icon("assets/icon.ico")
-            .compile()
-            .expect("embed assets/icon.ico in the executable");
+        // Needs rc.exe (MSVC), windres (-gnu) or llvm-rc (cross); without one the exe just gets no icon.
+        if let Err(e) = winresource::WindowsResource::new().set_icon("assets/icon.ico").compile() {
+            println!("cargo:warning=no exe icon embedded: {e}");
+        }
     }
 }
