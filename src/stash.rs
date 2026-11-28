@@ -1,7 +1,7 @@
 //! Stashes: list, show as a patch, apply, and drop after writing a backup that can bring the stash back.
 //! Everything but the drop itself goes by commit hash, since `stash@{n}` shifts when stashes come and go.
 
-use crate::{civil, fmt_bytes, git, git_with_limit, main_repo_of, now, quiet};
+use crate::{civil, fmt_bytes, git, git_with_limit, now, quiet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -32,9 +32,16 @@ impl Stash {
     }
 }
 
-/// A worktree shares its main repo's stashes; apply and the backup's name go to the main repo.
-fn main_of(path: &Path) -> PathBuf {
-    main_repo_of(path).unwrap_or_else(|| path.to_path_buf())
+/// All worktrees of a repo share its stashes (git keeps them in the common dir, so list, show and drop
+/// run in the row itself). Apply writes into the main worktree: this returns it when `path` is a linked
+/// worktree. A bare repo has no main worktree, so a worktree of one applies into itself (None).
+/// git resolves the link, which may be relative or point into a bare repo.
+pub fn main_worktree(path: &Path) -> Result<Option<PathBuf>, String> {
+    let out = git(path, &["worktree", "list", "--porcelain"])?;
+    let mut first = out.split("\n\n").next().unwrap_or_default().lines();
+    let main = first.next().and_then(|l| l.strip_prefix("worktree ")).map(PathBuf::from);
+    if first.any(|l| l == "bare") { return Ok(None) }
+    Ok(main.filter(|m| fs::canonicalize(m).ok() != fs::canonicalize(path).ok()))
 }
 
 fn list_raw(repo: &Path) -> Result<Vec<Stash>, String> {
@@ -54,10 +61,9 @@ fn parse_stash_list(out: &str) -> Vec<Stash> {
 
 /// The repo's stashes with their file counts.
 pub fn stashes(path: &Path) -> Result<Vec<Stash>, String> {
-    let repo = main_of(path);
-    let mut list = list_raw(&repo)?;
+    let mut list = list_raw(path)?;
     for s in &mut list {
-        s.files = stash_diff(&repo, &s.hash, &["--name-only"]).map_or(0, |o| o.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count());
+        s.files = stash_diff(path, &s.hash, &["--name-only"]).map_or(0, |o| o.split(|&b| b == b'\n').filter(|l| !l.is_empty()).count());
     }
     Ok(list)
 }
@@ -92,7 +98,7 @@ fn stash_diff_old_git(repo: &Path, hash: &str, opts: &[&str]) -> Result<Vec<u8>,
 
 /// One stash as a patch to read, cut after about 256 KB.
 pub fn stash_patch(path: &Path, hash: &str) -> Result<String, String> {
-    Ok(preview(&stash_diff(&main_of(path), hash, &["-p"])?, PREVIEW_BYTES))
+    Ok(preview(&stash_diff(path, hash, &["-p"])?, PREVIEW_BYTES))
 }
 
 /// The patch up to `max` bytes, cut at a line end, saying so when something was left out.
@@ -106,10 +112,21 @@ fn preview(patch: &[u8], max: usize) -> String {
 
 /// `git stash apply`, only into a working tree with no changed or untracked files, so nothing of the
 /// user's is mixed in or overwritten. The stash is kept. Conflicted files are named in the error.
+/// For a linked worktree it applies into the main worktree (see `main_worktree`).
 pub fn apply_stash(path: &Path, hash: &str) -> Result<(), String> {
-    let repo = main_of(path);
-    if !git(&repo, &["status", "--porcelain", "-z"])?.is_empty() {
+    let repo = main_worktree(path)?.unwrap_or_else(|| path.to_path_buf());
+    // Fixed options: the repo's config may hide untracked files (status.showUntrackedFiles=no) or submodules.
+    if !git(&repo, &["status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty() {
         return Err("not applied: the repo has changed or untracked files; commit or stash them first".into());
+    }
+    // git restores the stash's untracked (or ignored) files after the tracked changes and stops at one that
+    // exists, such as an ignored .env made since: the tree would be half applied. Status shows no ignored files.
+    let untracked = format!("{hash}^3");
+    if git(&repo, &["rev-parse", "--verify", "-q", &untracked]).is_ok() {
+        let names = git(&repo, &["ls-tree", "-r", "--name-only", "-z", &untracked])?;
+        if let Some(f) = names.split('\0').find(|f| !f.is_empty() && fs::symlink_metadata(repo.join(f)).is_ok()) {
+            return Err(format!("not applied: {f} exists, and the stash holds its own copy of it; move yours away first"));
+        }
     }
     // A long limit: stopping git halfway would leave a half-applied tree (large LFS files can take minutes).
     let Err(e) = git_with_limit(&repo, &["stash", "apply", hash], 1800) else { return Ok(()) };
@@ -126,7 +143,9 @@ pub fn apply_stash(path: &Path, hash: &str) -> Result<(), String> {
 /// (UTC): the whole patch under a header with the command that brings the stash back.
 /// Refuses unless `stash@{index}` is still `hash`. Returns the backup's path.
 pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<PathBuf, String> {
-    let repo = std::path::absolute(main_of(path)).map_err(|e| e.to_string())?;
+    // Named after the main worktree, which outlives a linked one that Tidy may remove; a bare repo's stash
+    // commands only run in a worktree.
+    let repo = std::path::absolute(main_worktree(path)?.unwrap_or_else(|| path.to_path_buf())).map_err(|e| e.to_string())?;
     let at = format!("stash@{{{index}}}");
     let moved = || Err(format!("not dropped: {at} is no longer the stash you chose (the stash list changed); open the list again"));
     let list = list_raw(&repo)?;
@@ -227,7 +246,8 @@ mod tests {
         let files = |b: Vec<u8>| { let mut v: Vec<String> = String::from_utf8(b).unwrap().lines().filter(|l| l.starts_with("diff --git")).map(String::from).collect(); v.sort(); v };
         assert_eq!(files(stash_diff_old_git(&d, &second, &["-p"]).unwrap()), files(stash_diff(&d, &second, &["-p"]).unwrap()));
 
-        // Refused while anything is untracked or changed; nothing applied.
+        // Refused while anything is untracked or changed, even when the repo's config hides untracked files.
+        sh(&d, &["config", "status.showUntrackedFiles", "no"]);
         write(&d, "mine.txt", "keep me");
         assert!(apply_stash(&d, &second).unwrap_err().contains("untracked"));
         assert!(!d.join("new.txt").exists());
@@ -236,6 +256,13 @@ mod tests {
         assert!(apply_stash(&d, &second).unwrap_err().contains("changed"));
         assert_eq!(fs::read_to_string(d.join("b.txt")).unwrap(), "x\n");
         sh(&d, &["checkout", "-q", "--", "."]);
+        // An ignored file where the stash has an untracked one: git would apply b.txt, then stop at new.txt.
+        write(&d, "new.txt", "mine\n");
+        write(&d, ".git/info/exclude", "new.txt\n");
+        assert!(apply_stash(&d, &second).unwrap_err().contains("new.txt exists"));
+        assert_eq!(fs::read_to_string(d.join("b.txt")).unwrap(), "x\n");
+        fs::remove_file(d.join("new.txt")).unwrap();
+        write(&d, ".git/info/exclude", "");
 
         // Clean: applied, untracked file included, the stash kept.
         apply_stash(&d, &second).unwrap();
@@ -278,5 +305,57 @@ mod tests {
         assert!(e.contains("conflicts in b.txt") && e.contains("kept"), "{e}");
         assert_eq!(stashes(&d).unwrap().len(), 1);
         for p in [&d, &out] { let _ = fs::remove_dir_all(p); }
+    }
+
+    /// Repo with one commit of a.txt = "x\n".
+    fn repo(d: &Path) {
+        fs::create_dir_all(d).unwrap();
+        sh(d, &["init", "-q"]);
+        sh(d, &["config", "core.autocrlf", "false"]);
+        write(d, "a.txt", "x\n");
+        sh(d, &["add", "."]);
+        sh(d, &["commit", "-qm", "init"]);
+    }
+
+    #[test]
+    fn worktrees_reach_their_own_repos_stashes() {
+        let d = std::env::temp_dir().join(format!("loose-ends-stash-wt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let read = |p: PathBuf| fs::read_to_string(p).unwrap();
+
+        // A worktree of a bare repo that sits inside another repo with a stash of its own.
+        let outer = d.join("outer");
+        repo(&outer);
+        write(&outer, "a.txt", "outer\n");
+        sh(&outer, &["stash", "push", "-q", "-m", "outer"]);
+        sh(&d, &["clone", "-q", "--bare", "outer", "outer/sub/proj.git"]);
+        sh(&outer.join("sub/proj.git"), &["config", "core.autocrlf", "false"]);
+        sh(&outer.join("sub/proj.git"), &["worktree", "add", "-q", "../wt", "main"]);
+        let wt = outer.join("sub/wt");
+        write(&wt, "a.txt", "in wt\n");
+        sh(&wt, &["stash", "push", "-q", "-m", "wt"]);
+        let l = stashes(&wt).unwrap();
+        assert_eq!(l.iter().map(|s| s.message.as_str()).collect::<Vec<_>>(), ["On main: wt"]);
+        assert_eq!(main_worktree(&wt).unwrap(), None, "a bare repo has no main worktree");
+        apply_stash(&wt, &l[0].hash).unwrap();
+        assert_eq!((read(wt.join("a.txt")), read(outer.join("a.txt"))), ("in wt\n".into(), "x\n".into()));
+        let b = drop_stash(&wt, 0, &l[0].hash, &d.join("backups")).unwrap();
+        assert!(b.file_name().unwrap().to_string_lossy().starts_with("wt-stash-"));
+        assert!(stashes(&wt).unwrap().is_empty());
+        assert_eq!(stashes(&outer).unwrap()[0].message, "On main: outer");
+
+        // A worktree linked by a relative path (git 2.48+; older git links it by an absolute one).
+        let main = d.join("main");
+        repo(&main);
+        sh(&main, &["-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "../rel"]);
+        let rel = d.join("rel");
+        write(&rel, "a.txt", "in rel\n");
+        sh(&rel, &["stash", "push", "-q", "-m", "rel"]);
+        let l = stashes(&rel).unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(main_worktree(&main).unwrap(), None);
+        apply_stash(&rel, &l[0].hash).unwrap();
+        assert_eq!((read(main.join("a.txt")), read(rel.join("a.txt"))), ("in rel\n".into(), "x\n".into()), "applied into the main worktree");
+        let _ = fs::remove_dir_all(&d);
     }
 }

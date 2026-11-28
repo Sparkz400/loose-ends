@@ -16,7 +16,7 @@ pub use config::{Config, config, set_config};
 
 // [stash] modules
 mod stash;
-pub use stash::{Stash, apply_stash, drop_stash, stash_patch, stashes};
+pub use stash::{Stash, apply_stash, drop_stash, main_worktree, stash_patch, stashes};
 
 // [remotes] modules
 
