@@ -117,6 +117,8 @@ struct Entry {
 fn walk(path: &Path, name: String, skip: &[String], e: &mut Entry) {
     // Another user's files (a Docker volume, a root-owned key) or a locked one.
     let unreadable = |e: &mut Entry, name: String| { e.unreadable.get_or_insert(format!("{name} cannot be read")); };
+    // Each level costs stack; an unpacked archive can nest thousands deep.
+    if name.matches('/').count() > 256 { return e.left_out.push((name, "nested more than 256 folders deep")) }
     let Ok(m) = fs::symlink_metadata(path) else { return unreadable(e, name) };
     if m.file_type().is_symlink() {
         return e.left_out.push((name, "a link; what it points to is not backed up"));

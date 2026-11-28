@@ -13,8 +13,12 @@ const PREVIEW_BYTES: usize = 256 * 1024;
 /// A repo's config must not run a program (external diff, textconv) or change the patch's look.
 const DIFF: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv"];
 
-/// What ends or expands a double-quoted string in a shell: PowerShell takes the typographic quotes as `"` too.
-const IN_QUOTES: [char; 6] = ['"', '`', '$', '\u{201C}', '\u{201D}', '\u{201E}'];
+/// What cmd, PowerShell and sh all take literally inside double quotes. Anything else may end the string (`"`, and
+/// in PowerShell also `“ ” „`) or expand in it (`$`, backtick, cmd's `%`, `!`); a backslash is a path separator on
+/// Windows only, and before a closing quote it would escape it.
+fn literal(c: char) -> bool {
+    c.is_alphanumeric() || " ._-/:+,@=~#()[]'".contains(c)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Stash {
@@ -221,9 +225,10 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
     // Removed again when the stash is not dropped: only what this call made, never an earlier backup.
     let mut written = vec![&out];
     // The message can hold someone else's commit subject; shells expand these inside double quotes.
-    let quoted = s.message.replace(IN_QUOTES, "'").replace('\\', "'");
+    let quoted: String = s.message.chars().map(|c| if literal(c) { c } else { '\'' }).collect();
     // Double quotes work in cmd, PowerShell and sh, but PowerShell and sh still expand $ and ` in them (sh also \ before those).
-    let paste = |p: &Path, what: &str| Some(p.display().to_string()).filter(|s| !s.contains(IN_QUOTES) && (cfg!(windows) || !s.contains('\\'))).unwrap_or_else(|| format!("<{what}>"));
+    let paste = |p: &Path, what: &str| Some(p.display().to_string())
+        .filter(|s| s.chars().all(|c| literal(c) || (cfg!(windows) && c == '\\')) && !s.ends_with('\\')).unwrap_or_else(|| format!("<{what}>"));
     let (repo_q, file_q, staged_q) = (paste(&repo, "the repo folder"), paste(&out, "this file"), paste(&staged_file, "that file"));
     let also = if staged.is_empty() { String::new() } else {
         format!("# Its staged changes differ from these; they are in {}, to apply with\n#   git -C \"{repo_q}\" apply --index \"{staged_q}\"\n", staged_file.display())
@@ -469,7 +474,7 @@ mod tests {
     #[test]
     fn backup_commands_never_carry_a_path_a_shell_would_expand() {
         // The second ends the quotes in PowerShell, which then runs calc.
-        for (i, name) in ["x$(touch PWNED)", "x\u{201D}; calc; \u{201D}"].into_iter().enumerate() {
+        for (i, name) in ["x$(touch PWNED)", "x\u{201D}; calc; \u{201D}", "x%PATH%!"].into_iter().enumerate() {
             let d = fixture(&format!("shell{i}")).join(name);
             repo(&d);
             write(&d, "a.txt", "y\n");
@@ -477,7 +482,7 @@ mod tests {
             let hash = stashes(&d).unwrap()[0].hash.clone();
             let text = read(drop_stash(&d, 0, &hash, &d.join("..").join("backups")).unwrap());
             let commands: Vec<&str> = text.lines().filter(|l| l.starts_with("#   git ")).collect();
-            assert!(commands.len() == 2 && commands.iter().all(|l| !l.contains(['$', '\u{201D}'])), "{text}");
+            assert!(commands.len() == 2 && commands.iter().all(|l| !l.contains(['$', '\u{201D}', '%', '!'])), "{text}");
             assert!(text.contains(&format!("stash store -m \"On main: m'\" {hash}")), "{text}");
             let _ = fs::remove_dir_all(d.parent().unwrap());
         }

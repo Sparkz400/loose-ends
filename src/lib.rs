@@ -358,11 +358,17 @@ pub(crate) fn holds_repo(dir: &Path) -> bool {
 
 /// Size on disk of a folder, without following symlinks or junctions (pnpm node_modules use them).
 pub fn dir_size(p: &Path) -> u64 {
+    size_below(p, 0)
+}
+
+// shortcut: below 256 folder levels nothing is counted (each level costs stack); real build output stays far above that.
+fn size_below(p: &Path, depth: u32) -> u64 {
     let Ok(m) = fs::symlink_metadata(p) else { return 0 };
     if !m.is_dir() {
         return if m.file_type().is_symlink() { 0 } else { m.len() };
     }
-    fs::read_dir(p).map_or(0, |es| es.flatten().par_bridge().map(|e| dir_size(&e.path())).sum())
+    if depth > 256 { return 0 }
+    fs::read_dir(p).map_or(0, |es| es.flatten().par_bridge().map(|e| size_below(&e.path(), depth + 1)).sum())
 }
 
 /// OS and IDE clutter that is not worth listing as "only on this disk".

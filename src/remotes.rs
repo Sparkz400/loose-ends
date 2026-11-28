@@ -65,13 +65,20 @@ pub fn classify(stderr: &str) -> RemoteHealth {
 
 /// `git ls-remote --heads` against every remote of the repo, never asking for a password.
 /// A repo's own config (it may come from a zip or a shared drive) names no program for it to run.
-// shortcut: credential.helper from the repo's config still runs on an HTTP login prompt; clearing it would drop the user's own too.
 pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String> {
     let names = crate::git(path, &["remote"])?;
-    // "<scope>\t<key> <value>" lines of the two settings that name a program to run.
-    let set = crate::git(path, &["config", "--show-scope", "--get-regexp", r"^core\.(sshcommand|gitproxy)$"]).unwrap_or_default();
+    // "<scope>\t<key> <value>" lines of the settings that name a program to run.
+    let set = crate::git(path, &["config", "--show-scope", "--get-regexp", r"^(core\.(sshcommand|gitproxy)|credential\..*helper)$"]).unwrap_or_default();
+    let repo_scope = |scope: &str| matches!(scope, "local" | "worktree");
+    let entries: Vec<(&str, &str)> = set.lines().filter_map(|l| l.split_once('\t')).collect();
+    let is_helper = |kv: &str| kv.split(' ').next().is_some_and(|k| k.starts_with("credential.") && k.ends_with(".helper"));
+    // An empty credential.helper drops every helper read so far; then the user's own (system, global) are added back in order.
+    let helpers: Vec<String> = if entries.iter().any(|(scope, kv)| repo_scope(scope) && is_helper(kv)) {
+        std::iter::once("credential.helper=".to_string()).chain(entries.iter().filter(|(scope, kv)| !repo_scope(scope) && is_helper(kv))
+            .map(|(_, kv)| kv.split_once(' ').map_or(format!("{kv}="), |(k, v)| format!("{k}={v}")))).collect()
+    } else { Vec::new() };
     let set_by = |key: &str, repo: bool| set.lines().filter_map(|l| l.split_once('\t'))
-        .any(|(scope, kv)| kv.split(' ').next() == Some(key) && repo == matches!(scope, "local" | "worktree"));
+        .any(|(scope, kv)| kv.split(' ').next() == Some(key) && repo == repo_scope(scope));
     let env = |v: &str| std::env::var_os(v).is_some();
     // A user's own ssh setup (plink, a wrapper) wins; BatchMode only replaces git's default `ssh`, or one the repo's config
     // names, which git would take even over GIT_SSH (GIT_SSH_COMMAND still beats the -c below).
@@ -79,8 +86,10 @@ pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String>
     Ok(names.lines().filter(|n| !n.is_empty()).map(|name| {
         // Same flags as `git_with_limit`, which cannot set the extra variables.
         let mut cmd = quiet("git");
-        cmd.arg("-C").arg(path).args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"]);
+        // http.saveCookies: the repo's config could name any file as the cookie jar to write.
+        cmd.arg("-C").arg(path).args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "http.saveCookies=false"]);
         if !own_ssh { cmd.args(["-c", "core.sshCommand=ssh -o BatchMode=yes"]); }
+        for h in &helpers { cmd.args(["-c", h]); }
         // A set GIT_PROXY_COMMAND, even empty, makes git skip every core.gitProxy (a program it runs for git:// remotes).
         if set_by("core.gitproxy", true) && !env("GIT_PROXY_COMMAND") { cmd.env("GIT_PROXY_COMMAND", ""); }
         // No prompt from git, its askpass helper or Git Credential Manager; English messages for `classify`.
@@ -187,6 +196,16 @@ mod tests {
         let (repo, ok) = (d.join("repo"), d.join("ok.git"));
         sh(&d, &["init", "-q", "--bare", ok.to_str().unwrap()]);
         sh(&d, &["init", "-q", repo.to_str().unwrap()]);
+        // An HTTP server that asks every request for a login, so git asks the credential helpers.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = server.local_addr().unwrap();
+        std::thread::spawn(move || for s in server.incoming().take(8).flatten() {
+            use std::io::{Read, Write};
+            let mut s = s;
+            let _ = s.read(&mut [0; 4096]);
+            let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let h_url = format!("http://{http}/x.git");
         // git runs a gitProxy without a shell (Git for Windows reads the #! line itself).
         let proxy = d.join("proxy.sh");
         std::fs::write(&proxy, "#!/bin/sh\nmkdir ran-proxy\n").unwrap();
@@ -196,11 +215,12 @@ mod tests {
         for (k, v) in [("protocol.ext.allow", "always"), ("remote.e.url", "ext::git init -q ran-ext"),
             ("remote.l.url", ok.to_str().unwrap()), ("remote.l.uploadpack", "git init -q ran-uploadpack #"),
             ("remote.s.url", "ssh://nonexistent.invalid/x.git"), ("core.sshCommand", "git init -q ran-ssh #"),
-            ("remote.g.url", "git://127.0.0.1:1/x"), ("core.gitProxy", proxy.to_str().unwrap())] {
+            ("remote.g.url", "git://127.0.0.1:1/x"), ("core.gitProxy", proxy.to_str().unwrap()),
+            ("remote.h.url", h_url.as_str()), ("credential.helper", "!git init -q ran-helper #")] {
             sh(&repo, &["config", k, v]);
         }
         let h = check_remotes(&repo).unwrap();
-        for ran in ["ran-ext", "ran-uploadpack", "ran-ssh", "ran-proxy"] { assert!(!repo.join(ran).exists(), "{ran}: {h:?}"); }
+        for ran in ["ran-ext", "ran-uploadpack", "ran-ssh", "ran-proxy", "ran-helper"] { assert!(!repo.join(ran).exists(), "{ran}: {h:?}"); }
         assert_eq!(h.iter().find(|r| r.0 == "l").unwrap().1, RemoteHealth::Ok, "a local remote still works");
         let _ = std::fs::remove_dir_all(&d);
         // Again with GIT_SSH set (plink users): git takes the repo's core.sshCommand over it. A child process, as the
