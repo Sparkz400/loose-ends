@@ -1,0 +1,679 @@
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Folder names that count as rebuildable build output. A folder is only offered for
+/// cleaning when git also reports it as a whole ignored directory, so a tracked `bin/` is safe.
+pub const JUNK: &[&str] = &[
+    "target", "node_modules", "Library", "Temp", "obj", "bin", ".venv", "venv",
+    "__pycache__", "dist", "build", ".gradle", ".next", ".pytest_cache",
+];
+
+/// Inside a folder git ignores as a whole there is no per-subfolder signal, so only names
+/// that are build output in every ecosystem are taken there.
+const NESTED_JUNK: &[&str] = &["target", "node_modules", "__pycache__", ".venv"];
+
+/// Folders never descended into while looking for repos.
+const SKIP: &[&str] = &["AppData", "$RECYCLE.BIN", "System Volume Information", "proc", "sys"];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Junk {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Repo {
+    pub path: PathBuf,
+    pub branch: String,
+    pub upstream: Option<String>,
+    /// Tracked files with changes.
+    pub changed: usize,
+    pub untracked: usize,
+    /// Of the current branch against its upstream.
+    pub ahead: u32,
+    pub behind: u32,
+    pub stashes: u32,
+    /// Commits on any local branch that are on no remote. Repo-wide: worktrees share it.
+    pub unpushed: u32,
+    pub remotes: u32,
+    /// Set for a linked worktree: the repo it belongs to.
+    pub main_repo: Option<PathBuf>,
+    pub last_commit: Option<i64>,
+    pub junk: Vec<Junk>,
+    pub error: Option<String>,
+}
+
+impl Repo {
+    pub fn junk_bytes(&self) -> u64 {
+        self.junk.iter().map(|j| j.size).sum()
+    }
+    /// Anything git would lose or show as a change. Untracked files count too, so Clean stays blocked.
+    pub fn dirty(&self) -> bool {
+        self.changed > 0 || self.untracked > 0
+    }
+    /// Work that exists only on this machine.
+    pub fn local_only(&self) -> bool {
+        self.stashes > 0 || (self.unpushed > 0 && self.remotes > 0) || (self.remotes == 0 && self.last_commit.is_some() && self.main_repo.is_none())
+    }
+    pub fn unfinished(&self) -> bool {
+        self.dirty() || self.local_only()
+    }
+    pub fn days_idle(&self) -> Option<i64> {
+        self.last_commit.map(|t| (now() - t) / 86_400)
+    }
+    pub fn stale(&self, days: i64) -> bool {
+        self.error.is_none() && !self.unfinished() && self.days_idle().is_some_and(|d| d >= days)
+    }
+    pub fn name(&self) -> String {
+        self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    }
+    /// Short description such as "3 changed, 2 not pushed, no upstream".
+    pub fn state(&self) -> String {
+        if let Some(e) = &self.error {
+            return format!("error: {}", e.lines().next().unwrap_or(""));
+        }
+        let mut s = Vec::new();
+        if self.changed > 0 { s.push(format!("{} changed", self.changed)); }
+        if self.untracked > 0 { s.push(format!("{} untracked", self.untracked)); }
+        if self.remotes == 0 && self.main_repo.is_none() && self.last_commit.is_some() {
+            s.push("no remote".into());
+        } else if self.unpushed > 0 {
+            s.push(format!("{} not pushed", self.unpushed));
+        }
+        if self.behind > 0 { s.push(format!("{} behind", self.behind)); }
+        if self.upstream.is_none() && self.last_commit.is_some() && self.remotes > 0 && self.branch != "(detached)" { s.push("no upstream".into()); }
+        if self.stashes > 0 { s.push(format!("{} stash", self.stashes)); }
+        if s.is_empty() { "clean".into() } else { s.join(", ") }
+    }
+    pub fn idle_text(&self) -> String {
+        self.days_idle().map_or_else(|| "no commits".into(), |d| format!("{d} d ago"))
+    }
+}
+
+/// What rebuilding a junk folder costs, so the user knows what they trade for the space.
+pub fn rebuild_hint(folder: &Path) -> &'static str {
+    match folder.file_name().and_then(|n| n.to_str()).unwrap_or("") {
+        "Library" | "Temp" => "Unity reimports all assets (slow)",
+        "target" => "Rust recompiles everything (slow)",
+        "node_modules" => "npm install (medium, needs network)",
+        ".venv" | "venv" => "pip install (medium, needs network)",
+        "bin" | "obj" => ".NET rebuild (medium)",
+        ".gradle" => "Gradle re-downloads and rebuilds (medium)",
+        "__pycache__" | ".pytest_cache" => "recreated automatically (fast)",
+        _ => "next build recreates it",
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Find every git repo (and linked worktree) below the roots.
+pub fn find_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for r in roots {
+        walk(r, &mut out);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    // `.git` is a folder in normal repos and a file in worktrees and submodules.
+    if dir.join(".git").exists() {
+        out.push(dir.to_path_buf());
+        // shortcut: repos nested inside another repo (non-submodule) are not found; recurse here if that matters.
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        // file_type() does not follow symlinks (or junctions on Windows), so no loops.
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || SKIP.contains(&name.as_ref()) || JUNK.contains(&name.as_ref()) {
+            continue;
+        }
+        walk(&e.path(), out);
+    }
+}
+
+/// For a linked worktree, `.git` is a file `gitdir: <main>/.git/worktrees/<name>`.
+fn main_repo_of(path: &Path) -> Option<PathBuf> {
+    let s = fs::read_to_string(path.join(".git")).ok()?;
+    let gitdir = PathBuf::from(s.trim().strip_prefix("gitdir:")?.trim());
+    let worktrees = gitdir.parent()?;
+    (worktrees.file_name()? == "worktrees").then(|| worktrees.parent()?.parent().map(Path::to_path_buf))?
+}
+
+/// A command that opens no console window on Windows (the GUI has none, so each git call would flash one).
+pub fn quiet(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(program);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+/// Local git calls; a repo slower than this (huge LFS files, network drive) shows as an error row.
+const LOCAL_SECS: u64 = 30;
+/// Calls that use the network: push, cargo, npm, dotnet.
+const NETWORK_SECS: u64 = 300;
+
+/// Run with a time limit, so one pathological repo cannot stall the whole scan.
+fn run(cmd: &mut Command, secs: u64) -> Result<(bool, String, String), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| format!("{name} not runnable: {e}"))?;
+    let reader = |mut p: Box<dyn Read + Send>| std::thread::spawn(move || { let mut b = Vec::new(); let _ = p.read_to_end(&mut b); b });
+    let out = reader(Box::new(child.stdout.take().unwrap()));
+    let err = reader(Box::new(child.stderr.take().unwrap()));
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let ok = loop {
+        if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
+            break s.success();
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            // The reader threads end when any grandchild (e.g. git-lfs) lets go of the pipes.
+            return Err(format!("{name} took longer than {secs} s and was stopped"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let text = |h: std::thread::JoinHandle<Vec<u8>>| String::from_utf8_lossy(&h.join().unwrap_or_default()).into_owned();
+    Ok((ok, text(out), text(err)))
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+    git_with_limit(repo, args, LOCAL_SECS)
+}
+
+fn git_with_limit(repo: &Path, args: &[&str], secs: u64) -> Result<String, String> {
+    let (ok, out, err) = run(quiet("git")
+        .arg("-C")
+        .arg(repo)
+        .arg("--no-optional-locks") // don't take index.lock while the user's IDE has the repo open
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0"), secs)?;
+    if ok { Ok(out) } else { Err(err.trim().to_string()) }
+}
+
+/// Parsed `git status --porcelain=v2 --branch --show-stash --ignored -z`.
+#[derive(Default, Debug)]
+pub struct Status {
+    pub repo: Repo,
+    /// Ignored folders whose name is build output.
+    pub junk: Vec<String>,
+    /// Other folders ignored as a whole; build output may sit inside.
+    pub ignored_dirs: Vec<String>,
+}
+
+pub fn parse_status(out: &str) -> Status {
+    let mut s = Status::default();
+    let r = &mut s.repo;
+    let mut tokens = out.split('\0');
+    while let Some(t) = tokens.next() {
+        if let Some(h) = t.strip_prefix("# branch.head ") {
+            r.branch = h.to_string();
+        } else if let Some(u) = t.strip_prefix("# branch.upstream ") {
+            r.upstream = Some(u.to_string());
+        } else if let Some(ab) = t.strip_prefix("# branch.ab ") {
+            let mut it = ab.split(' ');
+            r.ahead = it.next().and_then(|a| a.trim_start_matches('+').parse().ok()).unwrap_or(0);
+            r.behind = it.next().and_then(|b| b.trim_start_matches('-').parse().ok()).unwrap_or(0);
+        } else if let Some(n) = t.strip_prefix("# stash ") {
+            r.stashes = n.parse().unwrap_or(0);
+        } else if let Some(p) = t.strip_prefix("! ") {
+            // Only whole ignored directories (trailing '/'); single ignored files are never junk.
+            if let Some(dir) = p.strip_suffix('/') {
+                let last = dir.rsplit('/').next().unwrap_or(dir);
+                if JUNK.contains(&last) { s.junk.push(dir.to_string()) } else { s.ignored_dirs.push(dir.to_string()) }
+            }
+        } else if t.starts_with("? ") {
+            r.untracked += 1;
+        } else if t.starts_with("1 ") || t.starts_with("u ") {
+            r.changed += 1;
+        } else if t.starts_with("2 ") {
+            r.changed += 1;
+            tokens.next(); // renames carry the original path as an extra token
+        }
+    }
+    s
+}
+
+/// Build output inside a folder git ignores as a whole (git reports `sub/`, not `sub/node_modules/`).
+/// Stops at nested repos: their tracked files are not covered by our repo's ignore rules.
+fn nested_junk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if depth == 0 || dir.join(".git").exists() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let p = e.path();
+        if NESTED_JUNK.contains(&e.file_name().to_string_lossy().as_ref()) && !p.join(".git").exists() {
+            out.push(p);
+        } else {
+            nested_junk(&p, depth - 1, out);
+        }
+    }
+}
+
+/// Size on disk of a folder, without following symlinks or junctions (pnpm node_modules use them).
+pub fn dir_size(p: &Path) -> u64 {
+    let Ok(m) = fs::symlink_metadata(p) else { return 0 };
+    if !m.is_dir() {
+        return if m.file_type().is_symlink() { 0 } else { m.len() };
+    }
+    fs::read_dir(p).map_or(0, |es| es.flatten().par_bridge().map(|e| dir_size(&e.path())).sum())
+}
+
+pub fn status(path: &Path) -> Repo {
+    let mut r = match git(path, &["status", "--porcelain=v2", "--branch", "--show-stash", "--ignored", "-z"]) {
+        Ok(out) => {
+            let s = parse_status(&out);
+            let mut dirs: Vec<PathBuf> = s.junk.iter().map(|rel| path.join(rel)).collect();
+            for d in &s.ignored_dirs {
+                nested_junk(&path.join(d), 3, &mut dirs);
+            }
+            let mut r = s.repo;
+            r.junk = dirs.into_par_iter().map(|p| Junk { size: dir_size(&p), path: p }).collect();
+            r
+        }
+        Err(e) => Repo { error: Some(e), ..Default::default() },
+    };
+    r.path = path.to_path_buf();
+    r.main_repo = main_repo_of(path);
+    // Fails on a repo with no commits yet, which leaves last_commit empty.
+    r.last_commit = git(path, &["log", "-1", "--format=%ct"]).ok().and_then(|s| s.trim().parse().ok());
+    r.remotes = git(path, &["remote"]).map_or(0, |s| s.lines().count() as u32);
+    if r.remotes > 0 {
+        r.unpushed = git(path, &["rev-list", "--count", "--branches", "--not", "--remotes"])
+            .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    }
+    r
+}
+
+pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
+    let mut repos: Vec<Repo> = find_repos(roots).par_iter().map(|p| status(p)).collect();
+    link_worktrees(&mut repos);
+    repos
+}
+
+/// Point each worktree at its main repo's row (git stores the link as an absolute path, the
+/// scan may use relative ones), and show the shared stashes and unpushed commits once, on that row.
+pub fn link_worktrees(repos: &mut [Repo]) {
+    let rows: HashMap<PathBuf, PathBuf> = repos.iter()
+        .filter_map(|r| fs::canonicalize(&r.path).ok().map(|c| (c, r.path.clone()))).collect();
+    for r in repos.iter_mut() {
+        let Some(m) = &r.main_repo else { continue };
+        if let Some(row) = fs::canonicalize(m).ok().and_then(|c| rows.get(&c)) {
+            r.main_repo = Some(row.clone());
+            r.stashes = 0;
+            r.unpushed = 0;
+        }
+    }
+}
+
+/// Sort key that keeps each worktree right below its main repo.
+pub fn group_key(r: &Repo) -> (&Path, bool) {
+    (r.main_repo.as_deref().unwrap_or(&r.path), r.main_repo.is_some())
+}
+
+/// Move the chosen junk folders of a repo to the trash. Only folders that a fresh git check
+/// still reports as junk are touched, and nothing at all when the repo has changes.
+/// Always returns the repo as it is afterwards, so the caller never shows a stale row.
+pub fn clean(path: &Path, chosen: &[PathBuf]) -> (Repo, Result<(), String>) {
+    let fresh = status(path);
+    if let Some(e) = &fresh.error {
+        let e = e.clone();
+        return (fresh, Err(e));
+    }
+    if fresh.dirty() {
+        return (fresh, Err("repo has uncommitted or untracked files, not cleaning".into()));
+    }
+    let dirs: Vec<&PathBuf> = fresh.junk.iter().map(|j| &j.path).filter(|p| chosen.contains(p)).collect();
+    if dirs.is_empty() {
+        return (fresh, Ok(()));
+    }
+    // On Windows the trash crate refuses (and reports) items too big for the Recycle Bin instead of deleting them.
+    let res = trash::delete_all(dirs).map_err(|e| format!("some folders were not moved to the trash (too big for the Recycle Bin, or in use): {e}"));
+    (status(path), res)
+}
+
+// ---- pushing ----
+
+#[derive(Clone, Debug, Default)]
+pub struct Branch {
+    pub name: String,
+    pub upstream: Option<String>,
+    pub remote: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub gone: bool,
+    /// Commits on this branch that are on no remote (for branches without upstream).
+    pub local_only: u32,
+}
+
+impl Branch {
+    /// Pushing never forces: diverged or upstream-deleted branches are left to the user.
+    pub fn pushable(&self) -> bool {
+        if self.gone || self.behind > 0 { return false; }
+        if self.upstream.is_some() { self.ahead > 0 } else { self.local_only > 0 }
+    }
+    pub fn describe(&self) -> String {
+        match (&self.upstream, self.gone) {
+            (_, true) => "upstream was deleted, skipped".into(),
+            (Some(u), _) if self.behind > 0 => format!("{} ahead, {} behind {u}: pull first, skipped", self.ahead, self.behind),
+            (Some(u), _) => format!("{} commit(s) to {u}", self.ahead),
+            (None, _) => format!("{} commit(s), new branch on the remote", self.local_only),
+        }
+    }
+}
+
+/// Parse `for-each-ref --format=%(refname:short)%09%(upstream:short)%09%(upstream:remotename)%09%(upstream:track)`.
+pub fn parse_branches(out: &str) -> Vec<Branch> {
+    out.lines().filter(|l| !l.is_empty()).map(|l| {
+        let mut f = l.split('\t');
+        let mut b = Branch { name: f.next().unwrap_or("").into(), ..Default::default() };
+        b.upstream = f.next().filter(|s| !s.is_empty()).map(String::from);
+        b.remote = f.next().filter(|s| !s.is_empty()).map(String::from);
+        let track = f.next().unwrap_or("").trim_matches(|c| c == '[' || c == ']');
+        b.gone = track == "gone";
+        for part in track.split(", ") {
+            if let Some(n) = part.strip_prefix("ahead ") { b.ahead = n.parse().unwrap_or(0) }
+            if let Some(n) = part.strip_prefix("behind ") { b.behind = n.parse().unwrap_or(0) }
+        }
+        b
+    }).collect()
+}
+
+/// Local branches with work to push, plus the remote new branches go to.
+pub fn branches(path: &Path) -> Result<(Vec<Branch>, Option<String>), String> {
+    let out = git(path, &["for-each-ref", "--format=%(refname:short)%09%(upstream:short)%09%(upstream:remotename)%09%(upstream:track)", "refs/heads"])?;
+    let remotes = git(path, &["remote"])?;
+    let default_remote = remotes.lines().find(|r| *r == "origin").or(remotes.lines().next()).map(String::from);
+    let mut bs = parse_branches(&out);
+    for b in bs.iter_mut().filter(|b| b.upstream.is_none()) {
+        b.local_only = git(path, &["rev-list", "--count", &b.name, "--not", "--remotes"])
+            .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    }
+    bs.retain(|b| b.ahead > 0 || b.local_only > 0 || b.gone);
+    Ok((bs, default_remote))
+}
+
+/// Plain `git push`, never forced. New branches get `-u` so they track the remote afterwards.
+pub fn push(path: &Path, b: &Branch, default_remote: Option<&str>) -> Result<(), String> {
+    if !b.pushable() {
+        return Err(format!("{}: {}", b.name, b.describe()));
+    }
+    let remote = b.remote.as_deref().or(default_remote).ok_or("no remote to push to")?;
+    let mut args = vec!["push"];
+    if b.upstream.is_none() { args.push("-u") }
+    args.extend([remote, &b.name]);
+    git_with_limit(path, &args, NETWORK_SECS).map(|_| ()).map_err(|e| format!("{}: {e}", b.name))
+}
+
+// ---- outdated dependencies ----
+
+/// Count updates in `cargo update --dry-run` output: (semver-compatible updates, newer major versions).
+pub fn parse_cargo_dry_run(stderr: &str) -> (u32, u32) {
+    let compatible = stderr.lines().filter(|l| { let l = l.trim_start(); (l.starts_with("Updating ") || l.starts_with("Upgrading ")) && l.contains(" -> ") }).count() as u32;
+    // "note: pass `--verbose` to see 3 unchanged dependencies behind latest"
+    let major = stderr.lines().find_map(|l| l.split("to see ").nth(1)?.split(' ').next()?.parse().ok()).unwrap_or(0);
+    (compatible, major)
+}
+
+/// Each outdated package is one entry with a `"latest"` key in `npm outdated --json`.
+// shortcut: counts keys instead of parsing JSON; add serde_json if more detail is needed.
+pub fn count_key(json: &str, key: &str) -> u32 {
+    json.matches(&format!("\"{key}\"")).count() as u32
+}
+
+fn tool(name: &str) -> Command {
+    // rustup installs cargo to ~/.cargo/bin, which is often not on the PATH a desktop app gets.
+    if name == "cargo" {
+        let home = std::env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
+            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".cargo"))
+        });
+        let exe = home.map(|h| h.join("bin").join(if cfg!(windows) { "cargo.exe" } else { "cargo" }));
+        if let Some(exe) = exe.filter(|e| e.exists()) {
+            return quiet(&exe.to_string_lossy());
+        }
+    }
+    // npm is a .cmd script on Windows, which Command only finds with its extension.
+    quiet(if cfg!(windows) && name == "npm" { "npm.cmd" } else { name })
+}
+
+/// Check the repo root for Cargo, npm and .NET projects. Needs the network; .NET also restores (writes obj/).
+// shortcut: only manifests at the repo root; walk subfolders for monorepos.
+pub fn outdated(path: &Path) -> Vec<(&'static str, Result<String, String>)> {
+    let mut out = Vec::new();
+    if path.join("Cargo.toml").exists() {
+        let r = run(tool("cargo").args(["update", "--dry-run"]).current_dir(path), NETWORK_SECS).and_then(|(ok, _, err)| {
+            if !ok { return Err(err.lines().find(|l| l.starts_with("error")).unwrap_or("cargo failed").to_string()); }
+            let (c, m) = parse_cargo_dry_run(&err);
+            Ok(format!("{c} compatible update(s), {m} behind a newer major version"))
+        });
+        out.push(("Cargo", r));
+    }
+    if path.join("package.json").exists() {
+        // npm outdated exits 1 when something is outdated, so judge by the output.
+        let r = run(tool("npm").args(["outdated", "--json"]).current_dir(path), NETWORK_SECS).and_then(|(_, o, err)| {
+            if o.trim_start().starts_with('{') { Ok(format!("{} outdated package(s)", count_key(&o, "latest"))) } else { Err(err.trim().lines().next().unwrap_or("npm failed").to_string()) }
+        });
+        out.push(("npm", r));
+    }
+    let dotnet = fs::read_dir(path).into_iter().flatten().flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "sln" || x == "slnx" || x == "csproj"));
+    if dotnet {
+        let r = run(tool("dotnet").args(["list", "package", "--outdated", "--format", "json"]).current_dir(path), NETWORK_SECS).and_then(|(ok, o, err)| {
+            if ok { Ok(format!("{} outdated package(s)", count_key(&o, "latestVersion"))) } else { Err(o.lines().chain(err.lines()).find(|l| l.contains("error")).unwrap_or("dotnet failed").trim().to_string()) }
+        });
+        out.push((".NET", r));
+    }
+    out
+}
+
+// ---- weekly reminder ----
+
+pub const TASK_NAME: &str = "loose-ends-reminder";
+
+/// `schtasks` arguments that run `exe --remind GB <roots>` every Monday at 10:00.
+pub fn windows_reminder_args(exe: &Path, gb: u32, roots: &[PathBuf]) -> Result<Vec<String>, String> {
+    let mut tr = format!("\"{}\" --remind {gb}", exe.display());
+    for r in roots {
+        tr.push_str(&format!(" \"{}\"", r.display()));
+    }
+    if tr.len() > 261 {
+        return Err("path to the program plus folders is longer than Windows allows for a task (261 characters); move the program to a shorter path".into());
+    }
+    Ok(["/Create", "/F", "/SC", "WEEKLY", "/D", "MON", "/ST", "10:00", "/TN", TASK_NAME, "/TR", &tr].map(String::from).to_vec())
+}
+
+/// A crontab line for Linux; GUI apps from cron need the display variables.
+pub fn cron_line(exe: &Path, gb: u32, roots: &[PathBuf]) -> String {
+    let roots: Vec<String> = roots.iter().map(|r| format!("'{}'", r.display())).collect();
+    format!("0 10 * * 1 DISPLAY=:0 '{}' --remind {gb} {}", exe.display(), roots.join(" "))
+}
+
+pub fn fmt_bytes(b: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = b as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_porcelain() {
+        let out = "# branch.oid abc\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\0# stash 3\0\
+                   1 .M N... 100644 100644 100644 a b src/x.rs\0\
+                   2 R. N... 100644 100644 100644 a b R100 new.rs\0old.rs\0\
+                   ? notes.txt\0? a.txt\0! .env\0! target/\0! web/node_modules/\0! sub/\0! bin/x.exe\0";
+        let s = parse_status(out);
+        let r = &s.repo;
+        assert_eq!((r.branch.as_str(), r.upstream.as_deref()), ("main", Some("origin/main")));
+        assert_eq!((r.ahead, r.behind, r.stashes, r.changed, r.untracked), (2, 1, 3, 2, 2));
+        assert_eq!(s.junk, ["target", "web/node_modules"]);
+        assert_eq!(s.ignored_dirs, ["sub"]);
+    }
+
+    #[test]
+    fn parses_branches_and_tool_output() {
+        // Captured from real git, cargo, npm and dotnet runs.
+        let bs = parse_branches("feat\t\t\t\nmaster\torigin/master\torigin\t[ahead 1]\nold\torigin/old\torigin\t[gone]\nx\torigin/x\torigin\t[ahead 2, behind 3]\n");
+        assert_eq!(bs.len(), 4);
+        assert!(bs[0].upstream.is_none() && !bs[0].pushable()); // local_only not filled in yet
+        assert!(bs[1].pushable() && bs[1].ahead == 1);
+        assert!(bs[2].gone && !bs[2].pushable());
+        assert!((bs[3].ahead, bs[3].behind) == (2, 3) && !bs[3].pushable());
+
+        let cargo = "    Updating crates.io index\n     Locking 2 packages to latest compatible versions\n    Updating itoa v1.0.0 -> v1.0.19\n    Updating ryu v1.0.0 -> v1.0.23\nnote: pass `--verbose` to see 3 unchanged dependencies behind latest\nwarning: not updating lockfile due to dry run\n";
+        assert_eq!(parse_cargo_dry_run(cargo), (2, 3));
+        let npm = r#"{ "is-odd": { "current": "2.0.0", "wanted": "2.0.0", "latest": "3.0.1" }, "left-pad": { "current": "1.0.0", "latest": "1.3.0" } }"#;
+        assert_eq!(count_key(npm, "latest"), 2);
+        let dotnet = r#"{"topLevelPackages": [{"id": "Newtonsoft.Json", "requestedVersion": "12.0.1", "latestVersion": "13.0.4"}]}"#;
+        assert_eq!(count_key(dotnet, "latestVersion"), 1);
+    }
+
+    #[test]
+    fn reminder_commands() {
+        let a = windows_reminder_args(Path::new(r"C:\Tools\loose-ends.exe"), 20, &[PathBuf::from(r"D:\Dev")]).unwrap();
+        assert_eq!(a.last().unwrap(), r#""C:\Tools\loose-ends.exe" --remind 20 "D:\Dev""#);
+        assert!(windows_reminder_args(Path::new(&"x".repeat(300)), 20, &[]).is_err());
+        assert_eq!(cron_line(Path::new("/opt/le"), 5, &[PathBuf::from("/home/u/dev")]), "0 10 * * 1 DISPLAY=:0 '/opt/le' --remind 5 '/home/u/dev'");
+    }
+
+    #[test]
+    fn slow_commands_are_stopped() {
+        let mut slow = if cfg!(windows) { let mut c = quiet("ping"); c.args(["-n", "6", "127.0.0.1"]); c } else { let mut c = quiet("sleep"); c.arg("5"); c };
+        let t = std::time::Instant::now();
+        assert!(run(&mut slow, 1).unwrap_err().contains("longer than 1 s"));
+        assert!(t.elapsed().as_secs() < 4);
+        assert!(run(&mut quiet("git").arg("--version"), 10).unwrap().1.starts_with("git version"));
+    }
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git").arg("-C").arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false", "-c", "init.defaultBranch=main"])
+            .args(args).output().unwrap().status.success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn fixture(tag: &str, files: &[&str], gitignore: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("loose-ends-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        for f in files {
+            let p = d.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        fs::write(d.join(".gitignore"), gitignore).unwrap();
+        sh(&d, &["init", "-q"]);
+        sh(&d, &["add", "."]);
+        sh(&d, &["commit", "-qm", "init"]);
+        d
+    }
+
+    fn rel(r: &Repo) -> Vec<String> {
+        let mut v: Vec<_> = r.junk.iter().map(|j| j.path.strip_prefix(&r.path).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        v.sort();
+        v
+    }
+
+    /// The safety-critical part: only ignored build folders are offered, never secrets,
+    /// tracked folders, or folders inside a nested repo.
+    #[test]
+    fn only_ignored_build_output_is_junk_and_dirty_repos_are_refused() {
+        let d = fixture("safety", &["bin/tool", "target/debug/app", "web/node_modules/m/index.js", "web/index.js"],
+            "target/\n.env\nnode_modules/\nlocal/\nvendor/\n");
+        fs::write(d.join(".env"), "SECRET=1").unwrap();
+        // A folder ignored as a whole, holding build output and an ignored nested clone with a tracked bin/ and target/.
+        for f in ["local/tool/node_modules/x/i.js", "local/notes.txt", "vendor/clone/bin/keep.exe", "vendor/clone/target/keep"] {
+            let p = d.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        sh(&d.join("vendor/clone"), &["init", "-q"]);
+
+        let r = status(&d);
+        assert_eq!(rel(&r), ["local/tool/node_modules", "target", "web/node_modules"]);
+        assert!(r.junk_bytes() > 0 && !r.dirty());
+
+        fs::write(d.join("new.txt"), "untracked").unwrap();
+        let (after, res) = clean(&d, &r.junk.iter().map(|j| j.path.clone()).collect::<Vec<_>>());
+        assert!(res.unwrap_err().contains("untracked") && after.untracked == 1);
+        assert!(d.join("target").exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn worktrees_and_push_against_a_local_remote() {
+        let d = fixture("push", &["a.txt"], "");
+        let remote = d.with_extension("remote.git");
+        let _ = fs::remove_dir_all(&remote);
+        sh(&d, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(&d, &["push", "-q", "-u", "origin", "main"]);
+        sh(&d, &["commit", "-q", "--allow-empty", "-m", "ahead"]);
+        let wt = d.with_extension("wt");
+        let _ = fs::remove_dir_all(&wt);
+        sh(&d, &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()]);
+        sh(&wt, &["commit", "-q", "--allow-empty", "-m", "feat work"]);
+
+        let repos = scan(&[d.clone(), wt.clone()]);
+        let main = repos.iter().find(|r| r.path == d).unwrap();
+        let w = repos.iter().find(|r| r.path == wt).unwrap();
+        assert_eq!(w.main_repo.as_ref(), Some(&d)); // pointed at the row's own spelling of the path
+        assert_eq!((main.unpushed, w.unpushed), (2, 0)); // repo-wide count shown once, on the main row
+        // The link from git is absolute; a scan given another spelling of the folder must still match it.
+        let mut v = vec![main.clone(), Repo { main_repo: Some(d.join(".")), unpushed: 5, ..w.clone() }];
+        link_worktrees(&mut v);
+        assert_eq!((v[1].main_repo.as_ref(), v[1].unpushed), (Some(&d), 0));
+
+        let (bs, default_remote) = branches(&d).unwrap();
+        assert_eq!(bs.iter().map(|b| (b.name.as_str(), b.pushable())).collect::<Vec<_>>(), [("feat", true), ("main", true)]);
+        for b in &bs {
+            push(&d, b, default_remote.as_deref()).unwrap();
+        }
+        assert_eq!(status(&d).unpushed, 0);
+        assert!(branches(&d).unwrap().0.is_empty());
+        for p in [&d, &wt, &remote] {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+
+    /// Moves a tiny fixture folder to the real trash, so it is opt-in: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn clean_moves_chosen_junk_to_trash() {
+        let d = fixture("trash", &["target/a", "node_modules/b"], "target/\nnode_modules/\n");
+        let (after, res) = clean(&d, &[d.join("target")]);
+        res.unwrap();
+        assert!(!d.join("target").exists() && d.join("node_modules").exists());
+        assert_eq!(rel(&after), ["node_modules"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+}

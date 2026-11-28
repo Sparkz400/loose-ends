@@ -1,0 +1,12 @@
+[package]
+name = "loose-ends"
+version = "0.2.0"
+edition = "2024"
+description = "Find unfinished git work and reclaimable build junk across all your repos"
+license = "MIT"
+
+[dependencies]
+eframe = { version = "0.37", features = ["persistence"] }
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+trash = "5"
