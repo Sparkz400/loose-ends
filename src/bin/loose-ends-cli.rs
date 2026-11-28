@@ -7,12 +7,15 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
 
   --unfinished   only repos with changes, untracked files, unpushed commits or stashes
   --stale DAYS   only repos with nothing unfinished and no commit for DAYS days
+                 (or the folder's own threshold from the settings)
   --duplicates   only repos cloned from the same remote as another repo, with where
   --local        list ignored files that are not build output (.env, local databases):
                  git doesn't back them up, so they exist only on this disk
   --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
                  Slow and needs the network. The .NET check evaluates project files, which
                  can run build logic from the repo: only use it on folders of repos you trust.
+  --no-config    ignore the settings file (%APPDATA%\\loose-ends\\config.ron on Windows,
+                 ~/.config/loose-ends/config.ron on Linux), which the window's Settings… edits
 
 The window version is `loose-ends`. This tool only reads; cleaning, pushing and archiving happen in the window.";
 
@@ -30,6 +33,7 @@ fn main() {
             // [backup] flags
 
             // [settings] flags
+            "--no-config" => {} // read before the scan
 
             // [stash] flags
 
@@ -51,13 +55,18 @@ fn main() {
     // [speed] before scan
 
     // [settings] before scan
+    if !std::env::args().any(|a| a == "--no-config") {
+        let (cfg, err) = loose_ends::Config::load();
+        if let Some(e) = err { eprintln!("{e}"); }
+        loose_ends::set_config(cfg);
+    }
 
     let mut repos = scan(&roots);
     // [speed] after scan
 
     // [backup] after scan
 
-    repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(d)) && (!dupes || !r.clones.is_empty()));
+    repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(loose_ends::config().stale_days_for(&r.path, d))) && (!dupes || !r.clones.is_empty()));
     repos.sort_by(|a, b| group_key(a).cmp(&group_key(b)));
     println!("{:<30} {:<20} {:<40} {:>10} {:>11}", "REPO", "BRANCH", "STATE", "JUNK", "LAST COMMIT");
     for r in &repos {

@@ -12,5 +12,6 @@ categories = ["command-line-utilities", "development-tools", "filesystem"]
 [dependencies]
 eframe = { version = "0.37", features = ["persistence"] }
 rayon = "1.12"
+ron = "0.12.3"
 serde = { version = "1", features = ["derive"] }
 trash = "5"

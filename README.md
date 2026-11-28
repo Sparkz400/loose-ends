@@ -39,7 +39,7 @@ For every repo below the folders you choose:
 A folder is offered only when **both** are true:
 
 1. git reports it as an ignored directory, so a committed `bin/` or `build/` is never touched, and
-2. its name is on a build-output list (`target`, `node_modules`, `Library`, `Temp`, `obj`, `bin`, `.venv`, `venv`, `__pycache__`, `dist`, `build`, `.gradle`, `.next`, `.pytest_cache`).
+2. its name is on a build-output list (`target`, `node_modules`, `Library`, `Temp`, `obj`, `bin`, `.venv`, `venv`, `__pycache__`, `dist`, `build`, `.gradle`, `.next`, `.pytest_cache`) or is an extra name you added in [Settings](#settings).
 
 Additional guards:
 
@@ -78,6 +78,34 @@ loose-ends-cli --outdated       # also check dependencies (slow, needs the netwo
 ```
 
 Separate several folders in the window with `;` on Windows and `:` on Linux.
+
+### Settings
+
+**Settings…** in the window edits three lists. The window and `loose-ends-cli` both use them:
+
+- **Ignored folders** are never scanned. A full path skips that folder and everything below it. A plain name such as `vendor` skips every folder with that name.
+- **Extra build-folder names** count as build output on top of the built-in list, for example `out`. Like the built-in names, such a folder is offered for cleaning only when git ignores it as a whole. Names that usually hold source code (`src`, `lib`, `docs`, `include`, `app`) are allowed, with a warning.
+- **Stale thresholds per folder**: repos below a folder count as stale after that many days (1 to 3650), instead of the window's "Stale after" setting or the CLI's `--stale DAYS`. The longest matching path wins.
+
+They are stored in `%APPDATA%\loose-ends\config.ron` on Windows, and in `$XDG_CONFIG_HOME/loose-ends/config.ron` (usually `~/.config/loose-ends/config.ron`) on Linux. You can also edit the file by hand. In RON a backslash must be doubled, so write Windows paths with forward slashes:
+
+```ron
+(
+    ignore: [
+        "vendor",
+        "C:/Users/me/old-projects",
+    ],
+    extra_junk: [
+        "out",
+    ],
+    stale_overrides: [
+        ("C:/Users/me/work", 7),
+        ("C:/Users/me/work/archive", 365),
+    ],
+)
+```
+
+If the file can't be read or has an invalid entry, both tools use the defaults and say why. Saving from the window then replaces the file. `loose-ends-cli --no-config` ignores the file.
 
 ### Dependency checks run project tooling
 

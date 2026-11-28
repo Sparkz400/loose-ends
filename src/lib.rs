@@ -147,17 +147,22 @@ fn now() -> i64 {
 
 /// Find every git repo (and linked worktree) below the roots.
 pub fn find_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
+    find_repos_with(roots, &config())
+}
+
+/// [`find_repos`] with the given settings instead of the process-wide ones.
+pub fn find_repos_with(roots: &[PathBuf], cfg: &Config) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for r in roots {
-        walk(r, &mut out);
+        walk(r, cfg, &mut out);
     }
     out.sort();
     out.dedup();
     out
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-    if config().ignores(dir) {
+fn walk(dir: &Path, cfg: &Config, out: &mut Vec<PathBuf>) {
+    if cfg.ignores(dir) {
         return;
     }
     // `.git` is a folder in normal repos and a file in worktrees and submodules.
@@ -174,10 +179,10 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || SKIP.contains(&name.as_ref()) || config().is_junk_name(&name) {
+        if name.starts_with('.') || SKIP.contains(&name.as_ref()) || cfg.is_junk_name(&name) {
             continue;
         }
-        walk(&e.path(), out);
+        walk(&e.path(), cfg, out);
     }
 }
 
@@ -260,7 +265,11 @@ pub struct Status {
 }
 
 pub fn parse_status(out: &str) -> Status {
-    let cfg = config();
+    parse_status_with(out, &config())
+}
+
+/// [`parse_status`] with the given settings instead of the process-wide ones.
+pub fn parse_status_with(out: &str, cfg: &Config) -> Status {
     let mut s = Status::default();
     let r = &mut s.repo;
     let mut tokens = out.split('\0');
