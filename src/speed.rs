@@ -297,7 +297,9 @@ mod tests {
             fs::create_dir_all(&leaf).unwrap();
             fs::write(leaf.join("f"), "x").unwrap();
             assert_ne!(fingerprint_with(&d, &cfg, Some(&[])), fingerprint_with(&d, &cfg, Some(&[])), "{}", top.display());
-            fs::remove_dir_all(&top).unwrap();
+            // Level by level: remove_dir_all may keep a handle open per level, past Linux's default limit of 1024.
+            fs::remove_file(leaf.join("f")).unwrap();
+            for p in leaf.ancestors().take_while(|p| p.starts_with(&top)) { fs::remove_dir(p).unwrap(); }
         }
         let _ = fs::remove_dir_all(&d);
     }

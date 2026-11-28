@@ -143,13 +143,18 @@ pub fn apply_stash(path: &Path, hash: &str) -> Result<(), String> {
     if !git(&repo, &["status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none"])?.is_empty() {
         return Err("not applied: the repo has changed or untracked files; commit or stash them first".into());
     }
-    let theirs = |f: &str| Err(format!("not applied: {f} exists, and the stash holds its own copy of it; move yours away first"));
+    let theirs = |f: &str| Err(format!("not applied: {f} exists where the stash puts its own files; move yours away first"));
     // git's merge overwrites an ignored file in place where the stash adds or edits a file that HEAD no longer tracks
-    // (an ignored notes.md, a config.json untracked since), and status shows no ignored files. The tree is clean, so
-    // the index is HEAD.
+    // (an ignored notes.md, a config.json untracked since), and deletes one where the stash needs a folder. Status
+    // shows no ignored files. The tree is clean, so the index is HEAD.
     let tracked = git(&repo, &["ls-files", "-z"])?;
     let tracked: HashSet<&str> = tracked.split('\0').collect();
-    if let Some(f) = changed(&repo, &format!("{hash}^1"), hash)?.into_iter().find(|f| !tracked.contains(f.as_str()) && fs::symlink_metadata(repo.join(f)).is_ok()) {
+    // What is in the way of the stash's file `f`: an untracked file or folder at `f` (with `any`, a tracked one too),
+    // or an untracked file where `f` needs a folder.
+    let in_the_way = |f: &str, any: bool| Path::new(f).ancestors().filter_map(Path::to_str).filter(|a| !a.is_empty()).enumerate()
+        .find(|&(i, a)| fs::symlink_metadata(repo.join(a)).is_ok_and(|m| (!tracked.contains(a) && (i == 0 || !m.is_dir())) || (i == 0 && any)))
+        .map(|(_, a)| a.to_string());
+    if let Some(f) = changed(&repo, &format!("{hash}^1"), hash)?.iter().find_map(|f| in_the_way(f, false)) {
         return theirs(&f);
     }
     // git restores the stash's untracked (or ignored) files after the tracked changes and stops at one that
@@ -157,8 +162,8 @@ pub fn apply_stash(path: &Path, hash: &str) -> Result<(), String> {
     let untracked = format!("{hash}^3");
     if git(&repo, &["rev-parse", "--verify", "-q", &untracked]).is_ok() {
         let names = git(&repo, &["ls-tree", "-r", "--name-only", "-z", &untracked])?;
-        if let Some(f) = names.split('\0').find(|f| !f.is_empty() && fs::symlink_metadata(repo.join(f)).is_ok()) {
-            return theirs(f);
+        if let Some(f) = names.split('\0').filter(|f| !f.is_empty()).find_map(|f| in_the_way(f, true)) {
+            return theirs(&f);
         }
     }
     // A long limit: stopping git halfway would leave a half-applied tree (large LFS files can take minutes).
@@ -210,10 +215,8 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
         }
     };
     let staged_file = out.with_extension("staged.patch");
-    let failed = |e: std::io::Error| {
-        for p in [&out, &staged_file] { let _ = fs::remove_file(p); }
-        Err(format!("not dropped: could not write the backup {}: {e}", out.display()))
-    };
+    // Removed again when the stash is not dropped: only what this call made, never an earlier backup.
+    let mut written = vec![&out];
     // The message can hold someone else's commit subject; shells expand these inside double quotes.
     let quoted = s.message.replace(['"', '`', '$', '\\'], "'");
     // Double quotes work in cmd, PowerShell and sh, but PowerShell and sh still expand $ and ` in them (sh also \ before those).
@@ -226,18 +229,20 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
 # Bring the stash back (works until git's garbage collection removes the commit, usually weeks):\n\
 #   git -C \"{repo_q}\" stash store -m \"{quoted}\" {hash}\n# Or apply the changes below to the files:\n#   git -C \"{repo_q}\" apply \"{file_q}\"\n{also}\n",
         repo = repo.display(), msg = s.message, date = s.date());
-    if let Err(e) = f.write_all(header.as_bytes()).and_then(|()| f.write_all(&patch)).and_then(|()| f.sync_all()) {
-        return failed(e);
-    }
-    if !staged.is_empty() {
+    let res = f.write_all(header.as_bytes()).and_then(|()| f.write_all(&patch)).and_then(|()| f.sync_all()).and_then(|()| {
+        if staged.is_empty() { return Ok(()) }
+        let mut f = opts.open(&staged_file)?;
+        written.push(&staged_file);
         let head = format!("# The staged changes of the stash backed up in {}, against the commit it was made on.\n\n", out.display());
-        if let Err(e) = opts.open(&staged_file).and_then(|mut f| f.write_all(head.as_bytes()).and_then(|()| f.write_all(&staged)).and_then(|()| f.sync_all())) {
-            return failed(e);
-        }
+        f.write_all(head.as_bytes()).and_then(|()| f.write_all(&staged)).and_then(|()| f.sync_all())
+    });
+    if let Err(e) = res {
+        for p in written { let _ = fs::remove_file(p); }
+        return Err(format!("not dropped: could not write the backup {}: {e}", out.display()));
     }
     // git drops by index only, and indices shift when stashes come and go: check right before.
     if !git(&repo, &["rev-parse", "--verify", "-q", &at]).is_ok_and(|h| h.trim() == hash) {
-        for p in [&out, &staged_file] { let _ = fs::remove_file(p); }
+        for p in written { let _ = fs::remove_file(p); }
         return moved();
     }
     drop_at(&repo, &at, hash).map_err(|e| format!("not dropped: {e} (the backup is in {})", out.display()))?;
@@ -423,6 +428,17 @@ mod tests {
         let edit = stashes(&d).unwrap()[0].hash.clone();
         assert!(apply_stash(&d, &edit).unwrap_err().contains("config.json exists"));
         assert_eq!(read(d.join("config.json")), "mine\n");
+        // An ignored file where the stash needs a folder: git deletes it to make the folder.
+        fs::create_dir_all(d.join("dir")).unwrap();
+        write(&d, "dir/file.txt", "stashed\n");
+        sh(&d, &["add", "dir/file.txt"]);
+        sh(&d, &["stash", "push", "-q", "-m", "folder"]);
+        let _ = fs::remove_dir(d.join("dir"));
+        write(&d, ".git/info/exclude", "notes.md\ndir\n");
+        write(&d, "dir", "mine\n");
+        let folder = stashes(&d).unwrap()[0].hash.clone();
+        assert!(apply_stash(&d, &folder).unwrap_err().contains("dir exists"));
+        assert_eq!(read(d.join("dir")), "mine\n");
         let _ = fs::remove_dir_all(&d);
     }
 
