@@ -4,6 +4,7 @@
 // [backup] module
 
 // [settings] module
+mod settings;
 
 // [navigation] module
 
