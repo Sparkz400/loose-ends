@@ -863,7 +863,11 @@ pub fn apply_cleanup(path: &Path, branches: &[String], worktrees: &[PathBuf]) ->
     };
     let mut errors = Vec::new();
     let mut delete: Vec<String> = fresh.branches.iter().filter(|b| branches.contains(b)).cloned().collect();
-    for (dir, branch) in fresh.worktrees.iter().filter(|(d, _)| worktrees.contains(d)) {
+    // git reports worktree paths in its own spelling (forward slashes, long names where the
+    // caller may have an 8.3 short name), so compare resolved paths.
+    let resolve = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let chosen: Vec<PathBuf> = worktrees.iter().map(|w| resolve(w)).collect();
+    for (dir, branch) in fresh.worktrees.iter().filter(|(d, _)| chosen.contains(&resolve(d))) {
         match trash::delete(dir) {
             Ok(()) => delete.extend(branch.clone()),
             Err(e) => errors.push(format!("{}: not moved to the trash: {e}", dir.display())),
@@ -1104,7 +1108,8 @@ mod tests {
         assert_eq!(c.worktrees.iter().map(|w| w.1.as_deref()).collect::<Vec<_>>(), [Some("done")]);
 
         // Asking for more than offered changes nothing beyond the fresh candidates.
-        let errors = apply_cleanup(&d, &["merged-one".into(), "work-in-progress".into(), "main".into()], &[wt_done.clone(), wt_dirty.clone()]);
+        // The worktree is named in another spelling than git's (as with 8.3 short names on Windows).
+        let errors = apply_cleanup(&d, &["merged-one".into(), "work-in-progress".into(), "main".into()], &[d.join("..").join(wt_done.file_name().unwrap()), wt_dirty.clone()]);
         assert!(errors.is_empty(), "{errors:?}");
         assert!(!wt_done.exists() && wt_dirty.exists());
         let left = git(&d, &["branch", "--format=%(refname:short)"]).unwrap();
