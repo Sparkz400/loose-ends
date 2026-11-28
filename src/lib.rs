@@ -16,6 +16,8 @@ mod speed;
 // [backup] modules
 
 // [stash] modules
+mod stash;
+pub use stash::{Stash, apply_stash, drop_stash, main_worktree, stash_patch, stashes};
 
 // [remotes] modules
 mod remotes;

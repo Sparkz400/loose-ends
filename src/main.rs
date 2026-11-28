@@ -84,6 +84,7 @@ enum Msg {
     DepsChecked(Vec<(PathBuf, String)>),
 
     // [stash] messages
+    Stash(gui::stash::StashMsg),
 
     // [remotes] messages
     /// A row's menu asked to check these repos' remotes (the menu cannot start a job itself).
@@ -166,6 +167,7 @@ struct App {
     selected: HashSet<PathBuf>,
 
     // [stash] fields
+    stash_view: Option<gui::stash::StashDialog>,
 
     // [remotes] fields
     only_remote_problems: bool,
@@ -209,6 +211,7 @@ impl App {
             sort_reversed: storage.and_then(|s| eframe::get_value(s, "sort_reversed")).unwrap_or(false),
 
             // [stash] field init
+            stash_view: None,
 
             // [remotes] field init
             only_remote_problems: false,
@@ -336,6 +339,7 @@ impl App {
                 }
 
                 // [stash] message handling
+                Msg::Stash(m) => self.stash_message(m),
 
                 // [remotes] message handling
                 Msg::CheckRemotes(repos) => self.check_remotes(repos),
@@ -613,6 +617,12 @@ impl eframe::App for App {
                                     // [backup] row menu items
 
                                     // [stash] row menu items
+                                    if ui.add_enabled(r.stashes > 0, egui::Button::new("Stashes…"))
+                                        .on_hover_text("See each stash as a patch, apply one, or drop one after saving a backup").clicked() {
+                                        let _ = self.tx.send(Msg::Stash(gui::stash::StashMsg::Open(r.path.clone())));
+                                        ui.ctx().request_repaint();
+                                        ui.close();
+                                    }
 
                                     // [remotes] row menu items
                                     let checked = r.remotes_checked_at.map_or("never checked".to_string(), |t| format!("last checked {} min ago", (now() - t) / 60));
@@ -727,6 +737,7 @@ impl eframe::App for App {
         // [navigation] dialogs and windows
 
         // [stash] dialogs and windows
+        self.stash_dialog(ui.ctx());
 
         // [remotes] dialogs and windows
 

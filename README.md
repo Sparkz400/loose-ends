@@ -28,6 +28,7 @@ For every repo below the folders you choose:
 - **Archive**: for a repo whose work is all on a remote (no changes, untracked files, stashes, unpushed commits or linked worktrees), pack it into `<name>-<date>.tar.gz` in an archive folder, then move the repo folder to the trash. The archive holds the git history and every file except build output, including ignored files like `.env`. Before anything moves, the archive is read back and must contain every tracked file and the history.
 - **Restore**: unpack an archive back to where the repo was, or to a folder you pick. The archive is checked first: every entry must sit inside its one repo folder, and the target folder must not exist yet.
 - **Tidy branches and worktrees**: delete local branches already merged into the default branch (`git branch -d`, which refuses anything unmerged), and remove merged worktrees that have no changes. The worktree folder goes to the trash, then `git worktree prune` runs. Branches whose remote branch was deleted but that still have unmerged commits are listed and kept.
+- **Stashes**: list a repo's stashes, read each one as a patch (untracked files included), apply one into a working tree without changes or untracked files (the stash is kept, conflicts are named), or drop one. Before a drop, the whole patch is saved in a `stashes` folder inside the archive folder, as `<repo>-stash-<date>-<n>.patch`, with the `git stash store` command that brings the stash back until git's garbage collection removes it. A drop is refused when `stash@{n}` is no longer the stash you picked. All worktrees of a repo share its stashes; Apply on a linked worktree writes into the main worktree (for a worktree of a bare repo, into itself).
 - **Fetch**: per repo or for all, `git fetch --all --prune`, so "behind" and "not pushed" match the remotes. Scans themselves never touch the network.
 - **Repair slow status**: a repo whose status times out (often large Git LFS files with outdated index entries) can let git re-check its files once and save the result, so later scans are fast.
 - **Weekly reminder**: on Windows, a Task Scheduler task opens the window on Mondays if build output exceeds a threshold. On Linux the window shows a crontab line to add.
@@ -75,6 +76,7 @@ loose-ends-cli --unfinished     # only repos with work that exists only here
 loose-ends-cli --stale 60       # only repos with nothing unfinished and no commit for 60 days
 loose-ends-cli --duplicates     # only repos cloned from the same remote as another, with where
 loose-ends-cli --local          # list files that exist only on this disk (.env, local databases)
+loose-ends-cli --stashes        # list each repo's stashes with date and message
 loose-ends-cli --outdated       # also check dependencies (slow, needs the network; see below)
 ```
 
