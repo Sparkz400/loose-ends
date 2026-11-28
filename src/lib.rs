@@ -90,6 +90,8 @@ pub struct Repo {
     pub remote_health: Vec<(String, RemoteHealth)>,
     /// When that check ran, in seconds since 1970.
     pub remotes_checked_at: Option<i64>,
+    /// The remotes' names, as `git remote` lists them, so a rescan drops the health of a removed one.
+    pub remote_names: Vec<String>,
 
 }
 
@@ -403,7 +405,8 @@ pub fn status(path: &Path) -> Repo {
     };
     r.path = path.to_path_buf();
     r.main_repo = main_repo_of(path);
-    (r.last_commit, r.remotes, r.origin, r.unpushed) = speed::history(path);
+    (r.last_commit, r.remote_names, r.origin, r.unpushed) = speed::history(path);
+    r.remotes = r.remote_names.len() as u32;
     r
 }
 
@@ -438,8 +441,8 @@ pub fn link(repos: &mut [Repo]) {
     link_clones(repos);
 }
 
-/// `git remote -v` → (number of remotes, fetch URL of `origin` or else the first remote).
-pub fn parse_remotes(out: &str) -> (u32, Option<String>) {
+/// `git remote -v` → (remote names, fetch URL of `origin` or else the first remote).
+pub fn parse_remotes(out: &str) -> (Vec<String>, Option<String>) {
     let mut names: Vec<(&str, &str)> = Vec::new();
     for l in out.lines() {
         let mut f = l.split_whitespace();
@@ -447,7 +450,7 @@ pub fn parse_remotes(out: &str) -> (u32, Option<String>) {
             && !names.iter().any(|x| x.0 == n) { names.push((n, u)) }
     }
     let url = names.iter().find(|x| x.0 == "origin").or(names.first()).map(|x| x.1.to_string());
-    (names.len() as u32, url)
+    (names.iter().map(|x| x.0.to_string()).collect(), url)
 }
 
 /// The same remote spelled as https, ssh or scp-style (`git@host:owner/repo.git`) gives the same key.
@@ -1049,8 +1052,8 @@ mod tests {
         assert_eq!(normalize_url(r"C:\repos\x.git"), "c:/repos/x");
         assert_eq!(normalize_url("/srv/git/x.git/"), "/srv/git/x");
         let (n, url) = parse_remotes("backup\t/b.git (fetch)\nbackup\t/b.git (push)\norigin\tgit@h:o/r.git (fetch)\norigin\tgit@h:o/r.git (push)\n");
-        assert_eq!((n, url.as_deref()), (2, Some("git@h:o/r.git")));
-        assert_eq!(parse_remotes(""), (0, None));
+        assert_eq!((n, url.as_deref()), (vec!["backup".to_string(), "origin".into()], Some("git@h:o/r.git")));
+        assert_eq!(parse_remotes(""), (vec![], None));
         assert_eq!((civil(0), civil(20_000), civil(-1)), ((1970, 1, 1), (2024, 10, 4), (1969, 12, 31)));
         assert!(tar_safe("my repo") && tar_safe("my repo/web/node_modules"));
         for bad in ["-rf", "--to-command=x", "a*b", "a?", "[ab]", r"a\b"] { assert!(!tar_safe(bad), "{bad}"); }

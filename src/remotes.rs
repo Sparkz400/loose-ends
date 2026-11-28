@@ -5,7 +5,7 @@
 use crate::{Repo, now, quiet, run};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Per remote. ls-remote only lists refs, so only a host that does not answer takes this long.
 const REMOTE_SECS: u64 = 20;
@@ -64,26 +64,42 @@ pub fn classify(stderr: &str) -> RemoteHealth {
 }
 
 /// `git ls-remote --heads` against every remote of the repo, never asking for a password.
+/// A repo's own config (it may come from a zip or a shared drive) names no program for it to run.
+// shortcut: credential.helper from the repo's config still runs on an HTTP login prompt; clearing it would drop the user's own too.
 pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String> {
     let names = crate::git(path, &["remote"])?;
-    // A user's own ssh setup (plink, a wrapper) wins; BatchMode only replaces git's default `ssh`.
+    // A user's own ssh setup (plink, a wrapper) wins; BatchMode only replaces git's default `ssh`, or one the repo's config names.
     let own_ssh = ["GIT_SSH_COMMAND", "GIT_SSH"].iter().any(|v| std::env::var_os(v).is_some())
-        || crate::git(path, &["config", "--get", "core.sshCommand"]).is_ok();
+        || crate::git(path, &["config", "--show-scope", "--get", "core.sshCommand"])
+            .is_ok_and(|o| !matches!(o.split('\t').next(), Some("local" | "worktree")));
     Ok(names.lines().filter(|n| !n.is_empty()).map(|name| {
         // Same flags as `git_with_limit`, which cannot set the extra variables.
         let mut cmd = quiet("git");
-        cmd.arg("-C").arg(path).args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+        cmd.arg("-C").arg(path).args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"]);
         if !own_ssh { cmd.args(["-c", "core.sshCommand=ssh -o BatchMode=yes"]); }
         // No prompt from git, its askpass helper or Git Credential Manager; English messages for `classify`.
-        cmd.args(["ls-remote", "--heads", "--", name])
+        // --upload-pack: the repo's config cannot swap in another program (remote.<name>.uploadpack).
+        cmd.args(["ls-remote", "--upload-pack=git-upload-pack", "--heads", "--", name])
             .env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("LC_ALL", "C");
         let health = match run(&mut cmd, REMOTE_SECS) {
             Ok((true, _, _)) => RemoteHealth::Ok,
-            Ok((false, _, err)) => classify(&err),
+            Ok((false, _, err)) => match classify(&err) {
+                RemoteHealth::NotFound(m) if crate::git(path, &["remote", "get-url", name]).is_ok_and(|u| root_missing(u.trim())) => RemoteHealth::Unreachable(m),
+                h => h,
+            },
             Err(e) => RemoteHealth::Unreachable(e),
         };
         (name.to_string(), health)
     }).collect())
+}
+
+/// A remote path on a drive or network share that is not there (an unplugged disk, a NAS that is off), where git
+/// reports "does not appear to be a git repository" as for a deleted one. Linux keeps a mount point as an empty
+/// folder, so a missing mount looks like a deleted repo there.
+fn root_missing(url: &str) -> bool {
+    let root: std::path::PathBuf = Path::new(url.strip_prefix("file://").unwrap_or(url)).components()
+        .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).collect();
+    root.components().any(|c| matches!(c, Component::Prefix(_))) && !root.exists()
 }
 
 /// [`check_remotes`] for every main repo, in parallel. Worktrees share their repo's remotes.
@@ -96,14 +112,16 @@ pub fn check_all_remotes(repos: &mut [Repo]) {
 }
 
 /// The row that replaces `old` (same repo) with `fresh`. A fresh scan row has no remote health, so it
-/// keeps the old row's. A newer check wins, except that a login or network failure never clears a
-/// remote found gone: only Ok, a changed origin URL or removing that remote does.
+/// keeps the old row's, for the remotes it still has. A newer check wins, except that a login or network
+/// failure never clears a remote found gone: only Ok, a changed origin URL or removing that remote does.
 // shortcut: compares only origin's URL, so another remote whose URL changed keeps its old health until the next check; store every remote URL on Repo if that matters.
 pub fn carry_remote_health(old: &Repo, mut fresh: Repo) -> Repo {
     // No remotes left: nothing could ever re-check the old entries.
     if old.origin != fresh.origin || fresh.remotes == 0 { return fresh }
     if fresh.remotes_checked_at <= old.remotes_checked_at {
-        (fresh.remote_health, fresh.remotes_checked_at) = (old.remote_health.clone(), old.remotes_checked_at);
+        // A row without names comes from an older version's cache: keep everything rather than lift a refusal.
+        let kept = old.remote_health.iter().filter(|h| fresh.remote_names.is_empty() || fresh.remote_names.contains(&h.0)).cloned().collect();
+        (fresh.remote_health, fresh.remotes_checked_at) = (kept, old.remotes_checked_at);
     } else {
         for (name, h) in &mut fresh.remote_health {
             let was_gone = old.remote_health.iter().find(|o| &o.0 == name).filter(|o| matches!(o.1, RemoteHealth::NotFound(_)));
@@ -151,6 +169,41 @@ mod tests {
         let mut rows = vec![Repo { path: d.join("missing"), remotes: 1, ..Default::default() }];
         check_all_remotes(&mut rows);
         assert!(rows[0].remotes_checked_at.is_none() && rows[0].error.as_deref().is_some_and(|e| e.contains("could not list the remotes")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A .git/config from someone else (a zip, a shared drive) can name programs for ls-remote to run.
+    #[test]
+    fn a_repos_own_config_starts_no_program() {
+        let d = std::env::temp_dir().join(format!("loose-ends-remotes-hostile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (repo, ok) = (d.join("repo"), d.join("ok.git"));
+        sh(&d, &["init", "-q", "--bare", ok.to_str().unwrap()]);
+        sh(&d, &["init", "-q", repo.to_str().unwrap()]);
+        // Each makes a folder in the repo if git runs it; `#` ends the arguments git appends.
+        for (k, v) in [("protocol.ext.allow", "always"), ("remote.e.url", "ext::git init -q ran-ext"),
+            ("remote.l.url", ok.to_str().unwrap()), ("remote.l.uploadpack", "git init -q ran-uploadpack #"),
+            ("remote.s.url", "ssh://nonexistent.invalid/x.git"), ("core.sshCommand", "git init -q ran-ssh #")] {
+            sh(&repo, &["config", k, v]);
+        }
+        let h = check_remotes(&repo).unwrap();
+        for ran in ["ran-ext", "ran-uploadpack", "ran-ssh"] { assert!(!repo.join(ran).exists(), "{ran}: {h:?}"); }
+        assert_eq!(h.iter().find(|r| r.0 == "l").unwrap().1, RemoteHealth::Ok, "a local remote still works");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An unplugged disk says nothing about whether the repo on it still exists.
+    #[cfg(windows)]
+    #[test]
+    fn a_remote_on_a_missing_drive_is_unreachable_not_gone() {
+        let d = std::env::temp_dir().join(format!("loose-ends-remotes-drive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let free = ('D'..='Z').rev().find(|c| !Path::new(&format!("{c}:\\")).exists()).unwrap();
+        sh(&std::env::temp_dir(), &["init", "-q", d.to_str().unwrap()]);
+        sh(&d, &["remote", "add", "usb", &format!("{free}:/backup/repo.git")]);
+        let h = check_remotes(&d).unwrap();
+        assert!(matches!(h[..], [(_, RemoteHealth::Unreachable(_))]), "{h:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -214,5 +267,11 @@ mod tests {
         assert!(!checked(health(RemoteHealth::Ok)).remote_gone());
         let other = checked(vec![("upstream".into(), RemoteHealth::Unreachable("x".into()))]);
         assert!(!other.remote_gone() && other.remote_health.len() == 1, "a removed remote's entry goes");
+        // Also without a new check: `git remote remove old`, the obvious fix, clears it on the next scan.
+        let two = Repo { remote_health: vec![("old".into(), RemoteHealth::NotFound("x".into())), ("origin".into(), RemoteHealth::Ok)], ..gone.clone() };
+        let removed = carry_remote_health(&two, Repo { remote_names: vec!["origin".into()], ..ok.clone() });
+        assert!(!removed.remote_gone() && removed.remote_health.len() == 1 && removed.remotes_checked_at == Some(5));
+        // A row without names (cached by an older version) keeps every entry: dropping one could lift a refusal.
+        assert!(carry_remote_health(&two, ok.clone()).remote_gone());
     }
 }
