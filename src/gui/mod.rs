@@ -2,6 +2,7 @@
 //! its dialogs and panels in its own file, as `impl crate::App { ... }` blocks.
 
 // [backup] module
+pub(crate) mod backup;
 
 // [settings] module
 mod settings;
