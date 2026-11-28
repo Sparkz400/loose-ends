@@ -174,15 +174,18 @@ pub fn find_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
 pub fn find_repos_with(roots: &[PathBuf], cfg: &Config) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for r in roots {
-        walk(r, cfg, &mut out);
+        walk(r, 0, cfg, &mut out);
     }
     out.sort();
     out.dedup();
     out
 }
 
-fn walk(dir: &Path, cfg: &Config, out: &mut Vec<PathBuf>) {
-    if cfg.ignores(dir) {
+/// Folder levels below a scan root that are searched for repos; each level costs stack.
+const SEARCH_DEPTH: u32 = 64;
+
+fn walk(dir: &Path, depth: u32, cfg: &Config, out: &mut Vec<PathBuf>) {
+    if cfg.ignores(dir) || depth > SEARCH_DEPTH {
         return;
     }
     // `.git` is a folder in normal repos and a file in worktrees and submodules.
@@ -203,7 +206,7 @@ fn walk(dir: &Path, cfg: &Config, out: &mut Vec<PathBuf>) {
         if name.starts_with('.') || SKIP.contains(&name.as_ref()) || JUNK.contains(&name.as_ref()) {
             continue;
         }
-        walk(&e.path(), cfg, out);
+        walk(&e.path(), depth + 1, cfg, out);
     }
 }
 
@@ -361,13 +364,24 @@ pub fn dir_size(p: &Path) -> u64 {
     size_below(p, 0)
 }
 
-// shortcut: below 256 folder levels nothing is counted (each level costs stack); real build output stays far above that.
+/// In parallel near the top. Below 32 levels one folder after another from a list, not by recursion: each level
+/// of recursion costs stack, and an unpacked archive can nest thousands deep.
 fn size_below(p: &Path, depth: u32) -> u64 {
     let Ok(m) = fs::symlink_metadata(p) else { return 0 };
     if !m.is_dir() {
         return if m.file_type().is_symlink() { 0 } else { m.len() };
     }
-    if depth > 256 { return 0 }
+    if depth >= 32 {
+        let (mut total, mut todo) = (0, vec![p.to_path_buf()]);
+        while let Some(dir) = todo.pop() {
+            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                // As symlink_metadata: a link or junction is neither followed nor counted.
+                let Ok(m) = e.metadata() else { continue };
+                if m.is_dir() { todo.push(e.path()) } else if !m.file_type().is_symlink() { total += m.len() }
+            }
+        }
+        return total;
+    }
     fs::read_dir(p).map_or(0, |es| es.flatten().par_bridge().map(|e| size_below(&e.path(), depth + 1)).sum())
 }
 
@@ -1273,6 +1287,22 @@ mod tests {
         assert!(res.unwrap_err().contains("untracked") && after.untracked == 1);
         assert!(d.join("target").exists());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// An unpacked archive can nest thousands of folders; sizes and the repo search must neither overflow nor miss.
+    #[test]
+    fn very_deep_folders_are_measured_and_searched() {
+        let d = std::env::temp_dir().join(format!("loose-ends-deep-size-{}", std::process::id()));
+        let leaf = (0..4000).fold(d.clone(), |p, _| p.join("d"));
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("f"), "12345").unwrap();
+        fs::write(d.join("g"), "123").unwrap();
+        assert_eq!(dir_size(&d), 8);
+        assert!(find_repos_with(std::slice::from_ref(&d), &Config::default()).is_empty());
+        // Level by level: remove_dir_all may keep a handle open per level, past Linux's default limit of 1024.
+        fs::remove_file(leaf.join("f")).unwrap();
+        fs::remove_file(d.join("g")).unwrap();
+        for p in leaf.ancestors().take_while(|p| p.starts_with(&d)) { fs::remove_dir(p).unwrap(); }
     }
 
     /// A build-folder name on a folder that is, or holds, a clone: Clean would trash its commits and

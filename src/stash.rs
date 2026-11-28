@@ -16,8 +16,15 @@ const DIFF: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv"];
 /// What cmd, PowerShell and sh all take literally inside double quotes. Anything else may end the string (`"`, and
 /// in PowerShell also `“ ” „`) or expand in it (`$`, backtick, cmd's `%`, `!`); a backslash is a path separator on
 /// Windows only, and before a closing quote it would escape it.
+/// Each of these was run in cmd, PowerShell 7 and 5.1, and bash; U+0300 to U+036F are the accents of names
+/// written decomposed (macOS).
 fn literal(c: char) -> bool {
-    c.is_alphanumeric() || " ._-/:+,@=~#()[]'".contains(c)
+    c.is_alphanumeric() || " ._-/:+,@=~#()[]{}'&;\u{2019}".contains(c) || ('\u{300}'..='\u{36F}').contains(&c)
+}
+
+/// A value for a comment line of the header: a line break in it could start a line that looks like a command.
+fn shown(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { '?' } else { c }).collect()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -225,23 +232,28 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
     // Removed again when the stash is not dropped: only what this call made, never an earlier backup.
     let mut written = vec![&out];
     // The message can hold someone else's commit subject; shells expand these inside double quotes.
-    let quoted: String = s.message.chars().map(|c| if literal(c) { c } else { '\'' }).collect();
+    let mut quoted: String = s.message.chars().map(|c| if literal(c) { c } else { '\'' }).collect();
+    // Git Bash turns a leading `/` into a Windows path; PowerShell 5.1 drops an empty argument.
+    if quoted.starts_with('/') { quoted.replace_range(..1, "'") }
+    if quoted.trim().is_empty() { quoted = "(no message)".into() }
     // Double quotes work in cmd, PowerShell and sh, but PowerShell and sh still expand $ and ` in them (sh also \ before those).
     let paste = |p: &Path, what: &str| Some(p.display().to_string())
-        .filter(|s| s.chars().all(|c| literal(c) || (cfg!(windows) && c == '\\')) && !s.ends_with('\\')).unwrap_or_else(|| format!("<{what}>"));
+        // A share's leading \\ becomes \ in Git Bash.
+        .filter(|s| s.chars().all(|c| literal(c) || (cfg!(windows) && c == '\\')) && !s.ends_with('\\') && !s.starts_with("\\\\"))
+        .unwrap_or_else(|| format!("<{what}>"));
     let (repo_q, file_q, staged_q) = (paste(&repo, "the repo folder"), paste(&out, "this file"), paste(&staged_file, "that file"));
     let also = if staged.is_empty() { String::new() } else {
-        format!("# Its staged changes differ from these; they are in {}, to apply with\n#   git -C \"{repo_q}\" apply --index \"{staged_q}\"\n", staged_file.display())
+        format!("# Its staged changes differ from these; they are in {}, to apply with\n#   git -C \"{repo_q}\" apply --index \"{staged_q}\"\n", shown(&staged_file.display().to_string()))
     };
     let header = format!("# Backup of a stash that loose-ends dropped from {repo}\n# It was {at}: {msg}\n# Commit {hash}, made {date}\n#\n\
 # Bring the stash back (works until git's garbage collection removes the commit, usually weeks):\n\
 #   git -C \"{repo_q}\" stash store -m \"{quoted}\" {hash}\n# Or apply the changes below to the files:\n#   git -C \"{repo_q}\" apply \"{file_q}\"\n{also}\n",
-        repo = repo.display(), msg = s.message, date = s.date());
+        repo = shown(&repo.display().to_string()), msg = shown(&s.message), date = s.date());
     let res = f.write_all(header.as_bytes()).and_then(|()| f.write_all(&patch)).and_then(|()| f.sync_all()).and_then(|()| {
         if staged.is_empty() { return Ok(()) }
         let mut f = opts.open(&staged_file)?;
         written.push(&staged_file);
-        let head = format!("# The staged changes of the stash backed up in {}, against the commit it was made on.\n\n", out.display());
+        let head = format!("# The staged changes of the stash backed up in {}, against the commit it was made on.\n\n", shown(&out.display().to_string()));
         f.write_all(head.as_bytes()).and_then(|()| f.write_all(&staged)).and_then(|()| f.sync_all())
     });
     if let Err(e) = res {
@@ -484,6 +496,26 @@ mod tests {
             let commands: Vec<&str> = text.lines().filter(|l| l.starts_with("#   git ")).collect();
             assert!(commands.len() == 2 && commands.iter().all(|l| !l.contains(['$', '\u{201D}', '%', '!'])), "{text}");
             assert!(text.contains(&format!("stash store -m \"On main: m'\" {hash}")), "{text}");
+            let _ = fs::remove_dir_all(d.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn header_values_start_no_line_and_odd_messages_still_restore() {
+        // A line break in a message (a hand-made reflog) could start a line that reads like a command.
+        assert_eq!(shown("a\r#   git x\nb\u{2028}c"), "a?#   git x?b?c");
+        for (i, msg) in ["/usr/x", ""].into_iter().enumerate() {
+            let d = fixture(&format!("odd{i}")).join("r");
+            repo(&d);
+            write(&d, "a.txt", "y\n");
+            sh(&d, &["stash", "push", "-q"]);
+            let hash = stashes(&d).unwrap()[0].hash.clone();
+            sh(&d, &["stash", "drop", "-q"]);
+            sh(&d, &["stash", "store", "-m", msg, &hash]);
+            let text = read(drop_stash(&d, 0, &hash, &d.join("..").join("backups")).unwrap());
+            // Git Bash would turn "/usr/x" into a Windows path; PowerShell 5.1 drops an empty "".
+            let store = text.lines().find(|l| l.contains("stash store")).unwrap();
+            assert!(!store.contains("-m \"/") && !store.contains("-m \"\""), "{store}");
             let _ = fs::remove_dir_all(d.parent().unwrap());
         }
     }

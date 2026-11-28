@@ -63,49 +63,72 @@ pub fn classify(stderr: &str) -> RemoteHealth {
     }
 }
 
+/// The user's own git settings as they apply to the repo at `path`: system, global, what those include (an
+/// `includeIf "gitdir:…"` section that matches this repo too) and `git -c` from the environment, in git's order.
+/// Nothing from the repo's own config. A key written without `=` has no value.
+fn own_settings(path: &Path) -> Result<Vec<(String, Option<String>)>, String> {
+    // "<scope>\0<key>\n<value>\0" records: with -z a value's own newlines can't pose as another setting.
+    let list = crate::git(path, &["config", "-z", "--show-scope", "--list"])?;
+    let fields: Vec<&str> = list.split('\0').collect();
+    // Include lines are left out: what they include is listed already.
+    Ok(fields.as_chunks::<2>().0.iter().filter(|[scope, kv]| !matches!(*scope, "local" | "worktree") && !kv.starts_with("include"))
+        .map(|[_, kv]| kv.split_once('\n').map_or((kv.to_string(), None), |(k, v)| (k.to_string(), Some(v.to_string())))).collect())
+}
+
+/// A remote URL as git would use it from inside `repo`: a relative local path is relative to the repo.
+fn from_repo(url: &str, repo: &Path) -> String {
+    // git's rule: a local path has no ':' before its first '/' (on Windows also '\'), or starts with a drive letter.
+    let slash = url.find(|c| c == '/' || (cfg!(windows) && c == '\\'));
+    let local = match url.find(':') {
+        None => true,
+        Some(c) => slash.is_some_and(|s| s < c) || (cfg!(windows) && c == 1 && url.as_bytes()[0].is_ascii_alphabetic()),
+    };
+    if local && Path::new(url).is_relative() { repo.join(url).display().to_string() } else { url.to_string() }
+}
+
 /// `git ls-remote --heads` against every remote of the repo, never asking for a password.
-/// A repo's own config (it may come from a zip or a shared drive) names no program for it to run.
+/// The repo's own config (it may come from a zip or a shared drive) has no say beyond the URLs: git runs outside
+/// the repo with only the user's own settings, so no ssh command, proxy, credential helper, alias or other program
+/// named there runs, and no setting there can send the user's credentials elsewhere.
 pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String> {
     let names = crate::git(path, &["remote"])?;
-    // The settings that name a program to run, as "<scope>\0<key>\n<value>\0" records: with -z a value's own
-    // newlines can't pose as another setting from another scope.
-    let set = crate::git(path, &["config", "-z", "--show-scope", "--get-regexp", r"^(core\.(sshcommand|gitproxy)|credential\..*helper)$"]).unwrap_or_default();
-    let fields: Vec<&str> = set.split('\0').collect();
-    // (scope, key, value); a key written without `=` has no value.
-    let entries: Vec<(&str, &str, Option<&str>)> = fields.chunks_exact(2)
-        .map(|r| r[1].split_once('\n').map_or((r[0], r[1], None), |(k, v)| (r[0], k, Some(v)))).collect();
-    let repo_scope = |scope: &str| matches!(scope, "local" | "worktree");
-    let is_helper = |key: &str| key.starts_with("credential.") && key.ends_with(".helper");
-    // An empty credential.helper drops every helper read so far; then the user's own (system, global) are added back in order.
-    let helpers: Vec<String> = if entries.iter().any(|(scope, key, _)| repo_scope(scope) && is_helper(key)) {
-        std::iter::once("credential.helper=".to_string()).chain(entries.iter().filter(|(scope, key, _)| !repo_scope(scope) && is_helper(key))
-            .map(|(_, key, value)| value.map_or(key.to_string(), |v| format!("{key}={v}")))).collect()
-    } else { Vec::new() };
-    let set_by = |name: &str, repo: bool| entries.iter().any(|(scope, key, _)| *key == name && repo == repo_scope(scope));
+    let mut own = own_settings(path)?;
+    // A user's own ssh setup (plink, a wrapper) wins; otherwise ssh must fail instead of asking.
     let env = |v: &str| std::env::var_os(v).is_some();
-    // A user's own ssh setup (plink, a wrapper) wins; BatchMode only replaces git's default `ssh`, or one the repo's config
-    // names, which git would take even over GIT_SSH (GIT_SSH_COMMAND still beats the -c below).
-    let own_ssh = !set_by("core.sshcommand", true) && (env("GIT_SSH_COMMAND") || env("GIT_SSH") || set_by("core.sshcommand", false));
+    if !(env("GIT_SSH_COMMAND") || env("GIT_SSH") || own.iter().any(|(k, _)| k == "core.sshcommand")) {
+        own.push(("core.sshCommand".into(), Some("ssh -o BatchMode=yes".into())));
+    }
+    // A folder that is no repo; the ceiling stops git from looking for one above it.
+    let outside = std::env::temp_dir();
     Ok(names.lines().filter(|n| !n.is_empty()).map(|name| {
-        // Same flags as `git_with_limit`, which cannot set the extra variables.
-        let mut cmd = quiet("git");
-        // http.saveCookies: the repo's config could name any file as the cookie jar to write.
-        cmd.arg("-C").arg(path).args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "http.saveCookies=false"]);
-        if !own_ssh { cmd.args(["-c", "core.sshCommand=ssh -o BatchMode=yes"]); }
-        for h in &helpers { cmd.args(["-c", h]); }
-        // A set GIT_PROXY_COMMAND, even empty, makes git skip every core.gitProxy (a program it runs for git:// remotes).
-        if set_by("core.gitproxy", true) && !env("GIT_PROXY_COMMAND") { cmd.env("GIT_PROXY_COMMAND", ""); }
-        // No prompt from git, its askpass helper or Git Credential Manager; English messages for `classify`.
-        // --upload-pack: the repo's config cannot swap in another program (remote.<name>.uploadpack).
-        cmd.args(["ls-remote", "--upload-pack=git-upload-pack", "--heads", "--", name])
-            .env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("LC_ALL", "C");
-        let health = match run(&mut cmd, REMOTE_SECS) {
-            Ok((true, _, _)) => RemoteHealth::Ok,
-            Ok((false, _, err)) => match classify(&err) {
-                RemoteHealth::NotFound(m) if crate::git(path, &["remote", "get-url", name]).is_ok_and(|u| root_missing(u.trim())) => RemoteHealth::Unreachable(m),
-                h => h,
-            },
+        let health = match crate::git(path, &["remote", "get-url", "--", name]) {
             Err(e) => RemoteHealth::Unreachable(e),
+            Ok(url) => {
+                let url = from_repo(url.trim(), path);
+                let mut cmd = quiet("git");
+                cmd.current_dir(&outside).args(["ls-remote", "--heads", "--", &url]);
+                if let Some(up) = outside.parent() { cmd.env("GIT_CEILING_DIRECTORIES", up); }
+                // The settings go in as `git -c` would (GIT_CONFIG_COUNT takes any key, '=' and all), so system and
+                // global config are not read again; a name that is no file reads as empty.
+                cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", outside.join("loose-ends-no-such-gitconfig"))
+                    .env("GIT_CONFIG_COUNT", own.len().to_string());
+                for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"] { cmd.env_remove(v); }
+                for (i, (k, v)) in own.iter().enumerate() {
+                    cmd.env(format!("GIT_CONFIG_KEY_{i}"), k);
+                    // A key without `=` means true, as in a config file.
+                    cmd.env(format!("GIT_CONFIG_VALUE_{i}"), v.as_deref().unwrap_or("true"));
+                }
+                // No prompt from git, its askpass helper or Git Credential Manager; English messages for `classify`.
+                cmd.env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "").env("LC_ALL", "C");
+                match run(&mut cmd, REMOTE_SECS) {
+                    Ok((true, _, _)) => RemoteHealth::Ok,
+                    Ok((false, _, err)) => match classify(&err) {
+                        RemoteHealth::NotFound(m) if root_missing(&url) => RemoteHealth::Unreachable(m),
+                        h => h,
+                    },
+                    Err(e) => RemoteHealth::Unreachable(e),
+                }
+            }
         };
         (name.to_string(), health)
     }).collect())
@@ -191,51 +214,77 @@ mod tests {
     }
 
     /// A .git/config from someone else (a zip, a shared drive) can name programs for ls-remote to run.
+    /// The check runs in child processes with a global config of their own: an HTTP login prompt makes Git
+    /// Credential Manager (Git for Windows' system helper) write to the global config.
     #[test]
     fn a_repos_own_config_starts_no_program() {
+        const MARKERS: [&str; 9] = ["ran-ext", "ran-uploadpack", "ran-ssh", "ran-proxy", "ran-helper", "ran-forged", "ran-alias", "ran-vcs", "ran-spaced"];
+        if let Some(d) = std::env::var_os("LOOSE_ENDS_HOSTILE") {
+            let d = std::path::PathBuf::from(d);
+            let h = check_remotes(&d.join("repo")).unwrap();
+            for ran in MARKERS { assert!(!d.join(ran).exists(), "{ran}: {h:?}"); }
+            let get = |n: &str| &h.iter().find(|r| r.0 == n).unwrap().1;
+            assert_eq!((get("l"), get("r")), (&RemoteHealth::Ok, &RemoteHealth::Ok), "local remotes, also a relative one");
+            assert!(d.join("user-ran").exists(), "the user's own helper, from an includeIf section, still runs: {h:?}");
+            return;
+        }
         let d = std::env::temp_dir().join(format!("loose-ends-remotes-hostile-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let (repo, ok) = (d.join("repo"), d.join("ok.git"));
         sh(&d, &["init", "-q", "--bare", ok.to_str().unwrap()]);
         sh(&d, &["init", "-q", repo.to_str().unwrap()]);
+        // Programs run outside the repo now, so each leaves its folder at a full path.
+        let at = |name: &str| d.join(name).to_string_lossy().replace('\\', "/");
         // An HTTP server that asks every request for a login, so git asks the credential helpers.
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let http = server.local_addr().unwrap();
-        std::thread::spawn(move || for s in server.incoming().take(8).flatten() {
+        std::thread::spawn(move || for s in server.incoming().take(64).flatten() {
             use std::io::{Read, Write};
             let mut s = s;
             let _ = s.read(&mut [0; 4096]);
             let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         });
-        let h_url = format!("http://{http}/x.git");
         // git runs a gitProxy without a shell (Git for Windows reads the #! line itself).
         let proxy = d.join("proxy.sh");
-        std::fs::write(&proxy, "#!/bin/sh\nmkdir ran-proxy\n").unwrap();
+        std::fs::write(&proxy, format!("#!/bin/sh\nmkdir '{}'\n", at("ran-proxy"))).unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&proxy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        // Each makes a folder in the repo if git runs it; `#` ends the arguments git appends.
-        for (k, v) in [("protocol.ext.allow", "always"), ("remote.e.url", "ext::git init -q ran-ext"),
-            ("remote.l.url", ok.to_str().unwrap()), ("remote.l.uploadpack", "git init -q ran-uploadpack #"),
-            ("remote.s.url", "ssh://nonexistent.invalid/x.git"), ("core.sshCommand", "git init -q ran-ssh #"),
-            ("remote.g.url", "git://127.0.0.1:1/x"), ("core.gitProxy", proxy.to_str().unwrap()),
-            ("remote.h.url", h_url.as_str()), ("credential.helper", "!git init -q ran-helper #")] {
-            sh(&repo, &["config", k, v]);
-        }
+        // Each makes its folder if git runs it; `#` ends the arguments git appends.
+        let run = |name: &str| format!("git init -q '{}' #", at(name));
+        let spaced = format!("credential.http://a b@{http}.helper");
+        let settings = [
+            ("protocol.ext.allow", "always".to_string()), ("remote.e.url", format!("ext::git init -q {}", at("ran-ext"))),
+            ("remote.l.url", ok.to_string_lossy().into_owned()), ("remote.l.uploadpack", run("ran-uploadpack")),
+            ("remote.r.url", "../ok.git".to_string()),
+            ("remote.s.url", "ssh://nonexistent.invalid/x.git".to_string()), ("core.sshCommand", run("ran-ssh")),
+            ("remote.g.url", "git://127.0.0.1:1/x".to_string()), ("core.gitProxy", proxy.to_string_lossy().into_owned()),
+            ("remote.h.url", format!("http://{http}/x.git")), ("credential.helper", format!("!{}", run("ran-helper"))),
+            // A remote helper git cannot find falls back to an alias of that name.
+            ("remote.t.url", "zz::x".to_string()), ("alias.remote-zz", format!("!{}", run("ran-alias"))),
+            ("remote.v.url", format!("http://{http}/v.git")), ("remote.v.vcs", "yy".to_string()), ("alias.remote-yy", format!("!{}", run("ran-vcs"))),
+            // A space in the URL cut the key short when it was read by words.
+            ("remote.w.url", format!("http://a%20b@{http}/w.git")), (spaced.as_str(), format!("!{}", run("ran-spaced"))),
+        ];
+        for (k, v) in &settings { sh(&repo, &["config", k, v]); }
         // A value with a newline must not pass for a helper from the user's own (global) config.
-        sh(&repo, &["config", "--add", "credential.helper", "x\nglobal\tcredential.helper !git init -q ran-forged #"]);
-        let h = check_remotes(&repo).unwrap();
-        for ran in ["ran-ext", "ran-uploadpack", "ran-ssh", "ran-proxy", "ran-helper", "ran-forged"] { assert!(!repo.join(ran).exists(), "{ran}: {h:?}"); }
-        assert_eq!(h.iter().find(|r| r.0 == "l").unwrap().1, RemoteHealth::Ok, "a local remote still works");
-        let _ = std::fs::remove_dir_all(&d);
-        // Again with GIT_SSH set (plink users): git takes the repo's core.sshCommand over it. A child process, as the
-        // environment is process-wide.
-        if std::env::var_os("GIT_SSH").is_none() {
-            let o = Command::new(std::env::current_exe().unwrap()).args(["--exact", "remotes::tests::a_repos_own_config_starts_no_program"])
-                .env("GIT_SSH", "ssh").output().unwrap();
+        sh(&repo, &["config", "--add", "credential.helper", &format!("x\nglobal\tcredential.helper !{}", run("ran-forged"))]);
+        // The user's own setting for this folder, as one keeps a per-repo login in the global config.
+        let (global, work) = (d.join("global.gitconfig"), d.join("work.gitconfig"));
+        std::fs::write(&work, format!("[credential]\n\thelper = \"!{}\"\n", run("user-ran"))).unwrap();
+        std::fs::write(&global, format!("[includeIf \"gitdir/i:{}/\"]\n\tpath = {}\n", at("repo"), work.to_string_lossy().replace('\\', "/"))).unwrap();
+        // Again with GIT_SSH set (plink users), which git ranks below a core.sshCommand.
+        for ssh in [None, Some("ssh")] {
+            let _ = std::fs::remove_dir_all(d.join("user-ran"));
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["--exact", "remotes::tests::a_repos_own_config_starts_no_program"])
+                .env("LOOSE_ENDS_HOSTILE", &d).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", &global);
+            if let Some(s) = ssh { c.env("GIT_SSH", s); }
+            let o = c.output().unwrap();
             let out = String::from_utf8_lossy(&o.stdout);
-            assert!(o.status.success() && out.contains("1 passed"), "with GIT_SSH: {out}");
+            assert!(o.status.success() && out.contains("1 passed"), "GIT_SSH {ssh:?}: {out}");
         }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// An unplugged disk says nothing about whether the repo on it still exists.

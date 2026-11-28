@@ -29,8 +29,9 @@ const MAX_DEPTH: u32 = 64;
 
 /// One hash per entry below `dir` (path, and for files modified time and size), summed so the listing
 /// order does not matter. Leaves out `.git` and the inside of build folders: those in `build`, or with
-/// `None` every folder with a build-output name. `depth` is 0 for the folder the walk starts in.
-fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bool) -> u64 {
+/// `None` every folder with a build-output name. `depth` is 0 for the folder the walk starts in. `refs`: a walk
+/// of a git dir's refs/, which holds no repo, so a `.git` there is just a name (else such files could loop).
+fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bool, refs: bool) -> u64 {
     if depth > MAX_DEPTH {
         // Never the same twice, so such a repo is always read by git rather than reused.
         return hash(std::time::SystemTime::now());
@@ -38,7 +39,7 @@ fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bo
     let Ok(rd) = fs::read_dir(dir) else { return 0 };
     let entries: Vec<fs::DirEntry> = rd.flatten().collect();
     let (mut own, mut nested) = (0u64, nested);
-    if depth > 0 && entries.iter().any(|e| e.file_name() == ".git") {
+    if depth > 0 && !refs && entries.iter().any(|e| e.file_name() == ".git") {
         // A submodule, or a nested clone with its own `.git` folder: if this repo tracks it as a gitlink, its changes and commits
         // show in this repo's status. Telling an untracked clone apart needs the index, so its changes just cost a re-read.
         // Its build folders are not in `build`, and its status is never read: only names that are build output everywhere
@@ -65,7 +66,7 @@ fn tree(dir: &Path, depth: u32, cfg: &Config, build: Option<&[Junk]>, nested: bo
         let name = name.to_string_lossy();
         let build_output = if nested { NESTED_JUNK.contains(&name.as_ref()) }
             else { cfg.is_junk_name(&name) && build.is_none_or(|b| b.iter().any(|j| j.path == p)) };
-        if build_output { hash((&p, crate::holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, depth + 1, cfg, build, nested)) }
+        if build_output { hash((&p, crate::holds_repo(&p))) } else { hash(&p).wrapping_add(tree(&p, depth + 1, cfg, build, nested, refs)) }
     }).reduce(|| 0, u64::wrapping_add).wrapping_add(own)
 }
 
@@ -82,7 +83,7 @@ fn git_state(dir: &Path, cfg: &Config, depth: u32) -> u64 {
     // Dropping an older stash only rewrites its log, so that counts too.
     let shared = ["packed-refs", "config", "refs/stash", "logs/refs/stash", "info/exclude", "reftable/tables.list"].map(|f| stamp(&common.join(f)));
     // Nothing is left out of refs/: a branch may well be called `build`.
-    hash((link, own, shared, tree(&common.join("refs"), depth + 1, cfg, Some(&[]), false)))
+    hash((link, own, shared, tree(&common.join("refs"), depth + 1, cfg, Some(&[]), false, true)))
 }
 
 /// Hash of everything `status` depends on, never 0. `build`: the build folders git reported last
@@ -94,7 +95,7 @@ pub(crate) fn fingerprint_with(path: &Path, cfg: &Config, build: Option<&[Junk]>
     let global = home.map(|h| [".gitconfig", ".config/git/config", ".config/git/ignore"].map(|f| stamp(&h.join(f))));
     // shortcut: change is seen through modified times and sizes; an edit that keeps both (within the clock's resolution
     // on FAT drives, or a file still held open on NTFS) shows once anything else in the repo changes.
-    hash((env!("CARGO_PKG_VERSION"), &cfg.extra_junk, global, git_state(path, cfg, 0), tree(path, 0, cfg, build, false))).max(1)
+    hash((env!("CARGO_PKG_VERSION"), &cfg.extra_junk, global, git_state(path, cfg, 0), tree(path, 0, cfg, build, false, false))).max(1)
 }
 
 /// The row for `path`: the one from `previous` if its fingerprint is unchanged, else a fresh [`status`].
@@ -307,14 +308,19 @@ mod tests {
 
     /// `.git` files that point back at a folder the walk is in (an unpacked archive can hold them; a clone cannot).
     #[test]
-    fn git_files_that_loop_never_overflow() {
+    fn git_files_that_loop_end_at_once() {
         let d = fixture("loop");
         fs::create_dir_all(d.join("a")).unwrap();
-        fs::create_dir_all(d.join("evil").join("refs").join("x")).unwrap();
         fs::write(d.join("a").join(".git"), "gitdir: ../evil\n").unwrap();
-        fs::write(d.join("evil").join("refs").join("x").join(".git"), "gitdir: ../..\n").unwrap();
+        // Two of them: each pass through refs/ would walk refs/ twice more, so a depth limit alone took hours.
+        for x in ["x0", "x1"] {
+            fs::create_dir_all(d.join("evil").join("refs").join(x)).unwrap();
+            fs::write(d.join("evil").join("refs").join(x).join(".git"), "gitdir: ../..\n").unwrap();
+        }
         let cfg = Config::default();
-        assert_ne!(fingerprint_with(&d, &cfg, Some(&[])), fingerprint_with(&d, &cfg, Some(&[])), "never reused");
+        let t = std::time::Instant::now();
+        assert_eq!(fingerprint_with(&d, &cfg, Some(&[])), fingerprint_with(&d, &cfg, Some(&[])), "nothing changed");
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
         let _ = fs::remove_dir_all(&d);
     }
 
