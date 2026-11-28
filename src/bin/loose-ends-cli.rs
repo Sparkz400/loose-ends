@@ -13,7 +13,7 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
                  remote was deleted or moved stops looking pushed. Needs the network.
   --local        list ignored files that are not build output (.env, local databases):
                  git doesn't back them up, so they exist only on this disk
-  --outdated    also check Cargo, npm and .NET projects in each repo and its subfolders.
+  --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
                  Slow and needs the network. The .NET check evaluates project files, which
                  can run build logic from the repo: only use it on folders of repos you trust.
 
