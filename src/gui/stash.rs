@@ -2,13 +2,14 @@
 
 use crate::{App, Msg, file_name};
 use eframe::egui;
-use loose_ends::{Stash, apply_stash, drop_stash, stash_patch, stashes, status};
+use loose_ends::{Stash, apply_stash, drop_stash, main_worktree, stash_patch, stashes, status};
 use std::path::{Path, PathBuf};
 
 pub enum StashMsg {
     /// From the row menu, which only holds `&self` and so cannot start a job itself.
     Open(PathBuf),
-    List(PathBuf, Result<Vec<Stash>, String>),
+    /// The stashes, and the main worktree Apply writes into when the row is a linked worktree.
+    List(PathBuf, Result<(Vec<Stash>, Option<PathBuf>), String>),
     /// The preview of the stash with this hash.
     Patch(String, Result<String, String>),
 }
@@ -16,6 +17,7 @@ pub enum StashMsg {
 pub struct StashDialog {
     /// The row it was opened from; for a worktree, the stashes and Apply are its main repo's.
     row: PathBuf,
+    main: Option<PathBuf>,
     list: Vec<Stash>,
     chosen: usize,
     patch: String,
@@ -25,14 +27,14 @@ pub struct StashDialog {
 impl App {
     pub(crate) fn stash_message(&mut self, m: StashMsg) {
         match m {
-            StashMsg::Open(row) => self.job("Reading stashes…", move || match stashes(&row) {
+            StashMsg::Open(row) => self.job("Reading stashes…", move || match stashes(&row).and_then(|l| Ok((l, main_worktree(&row)?))) {
                 // The row was out of date: refresh it instead of showing an empty dialog.
-                Ok(l) if l.is_empty() => Msg::Updated(vec![status(&row)], vec![], format!("{} has no stashes.", file_name(&row))),
+                Ok((l, _)) if l.is_empty() => Msg::Updated(vec![status(&row)], vec![], format!("{} has no stashes.", file_name(&row))),
                 res => Msg::Stash(StashMsg::List(row, res)),
             }),
-            StashMsg::List(row, Ok(list)) => {
+            StashMsg::List(row, Ok((list, main))) => {
                 self.busy = None;
-                self.stash_view = Some(StashDialog { row, list, chosen: 0, patch: String::new(), confirm_drop: false });
+                self.stash_view = Some(StashDialog { row, main, list, chosen: 0, patch: String::new(), confirm_drop: false });
                 self.load_stash_patch();
             }
             StashMsg::List(_, Err(e)) => { self.busy = None; self.status = e; }
@@ -55,11 +57,10 @@ impl App {
         let Some(d) = &mut self.stash_view else { return };
         let idle = self.busy.is_none();
         let backups = Path::new(&self.archive_dir).join("stashes");
-        let main = self.repos.iter().find(|r| r.path == d.row).and_then(|r| r.main_repo.clone());
         let (mut pick, mut apply, mut drop) = (None, false, false);
         let modal = egui::Modal::new(egui::Id::unique("stashes")).show(ctx, |ui| {
             ui.heading(format!("Stashes of {}", file_name(&d.row)));
-            if let Some(m) = &main {
+            if let Some(m) = &d.main {
                 ui.weak(format!("Shared with the main repo {}; Apply changes the files there.", m.display()));
             }
             // Each column in its own vertical ui: a scroll area's content takes its parent's layout.
