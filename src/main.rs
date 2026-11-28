@@ -25,6 +25,13 @@ fn main() -> eframe::Result {
             remind = args.next().and_then(|g| g.parse::<u64>().ok());
         }
         // [backup] main args
+        else if a == "--backup" {
+            // `--backup DIR ROOTS...` is what the weekly backup task runs: back up, no window.
+            let dir = PathBuf::from(args.next().unwrap_or_default());
+            roots.extend(args.by_ref().map(PathBuf::from));
+            // shortcut: runs with the default settings, as there is no settings file yet; load it here once there is.
+            std::process::exit(i32::from(loose_ends::scheduled_backup(&dir, &roots).is_err()));
+        }
 
         // [settings] main args
 
@@ -76,6 +83,7 @@ enum Msg {
     // [speed] messages
 
     // [backup] messages
+    BackedUp(Result<loose_ends::Backup, String>),
 
     // [settings] messages
 
@@ -151,6 +159,10 @@ struct App {
     // [speed] fields
 
     // [backup] fields
+    backup_dir: String,
+    backing_up: Option<gui::backup::BackupDialog>,
+    /// Set by a row's menu, where the rows hold `self` borrowed; the dialog opens from it.
+    backup_row: std::cell::Cell<Option<PathBuf>>,
 
     // [settings] fields
     /// The open Settings dialog: the settings being edited, and what the last Save refused.
@@ -202,6 +214,8 @@ impl App {
             // [speed] field init
 
             // [backup] field init
+            backup_dir: get("backup_dir").unwrap_or_else(|| home().join("loose-ends-backups").display().to_string()),
+            backing_up: None, backup_row: Default::default(),
 
             // [settings] field init
             settings: None, config_error: None,
@@ -328,6 +342,10 @@ impl App {
 // [speed] message handling
 
                 // [backup] message handling
+                Msg::BackedUp(res) => {
+                    self.busy = None;
+                    self.status = res.map_or_else(|e| format!("Backup failed: {e}"), |b| b.summary());
+                }
 
                 // [settings] message handling
 
@@ -434,6 +452,7 @@ impl eframe::App for App {
         // [speed] save
 
         // [backup] save
+        eframe::set_value(storage, "backup_dir", &self.backup_dir);
 
         // [settings] save
 
@@ -475,6 +494,10 @@ impl eframe::App for App {
                     .on_hover_text("git fetch --all --prune in every repo, so 'behind' and 'not pushed' match the remotes. Uses the network.")
                     .clicked() { self.fetch_rows(fetchable); }
                 // [backup] toolbar buttons
+                if ui.add_enabled(self.busy.is_none(), egui::Button::new("Back up local files…"))
+                    .on_hover_text("Pack the files that exist only on this disk (the Only here column) into a .tar.gz").clicked() {
+                    self.open_backup(None);
+                }
 
                 // [settings] toolbar buttons
                 self.settings_button(ui, idle);
@@ -615,6 +638,10 @@ impl eframe::App for App {
                                 ui.menu_button("More", |ui| {
                                     let main = r.main_repo.is_none();
                                     // [backup] row menu items
+                                    if ui.add_enabled(!r.local_files.is_empty(), egui::Button::new("Back up local files…"))
+                                        .on_hover_text("Pack this repo's files that exist only on this disk into a .tar.gz").clicked() {
+                                        self.backup_row.set(Some(r.path.clone())); ui.close();
+                                    }
 
                                     // [stash] row menu items
                                     if ui.add_enabled(r.stashes > 0, egui::Button::new("Stashes…"))
@@ -730,6 +757,7 @@ impl eframe::App for App {
         // [speed] dialogs and windows
 
         // [backup] dialogs and windows
+        self.backup_dialog(ui.ctx());
 
         // [settings] dialogs and windows
         self.settings_dialog(ui.ctx());

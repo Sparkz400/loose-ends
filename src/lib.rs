@@ -14,6 +14,8 @@ pub use config::{Config, config, set_config};
 mod speed;
 
 // [backup] modules
+mod backup;
+pub use backup::{BACKUP_TASK, BACKUP_WARNING, Backup, backup_cron_line, backup_local_files, scheduled_backup, windows_backup_args};
 
 // [stash] modules
 mod stash;
