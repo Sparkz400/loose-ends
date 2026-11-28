@@ -10,6 +10,7 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
   --duplicates   only repos cloned from the same remote as another repo, with where
   --local        list ignored files that are not build output (.env, local databases):
                  git doesn't back them up, so they exist only on this disk
+  --stashes      list each repo's stashes (index, date, message)
   --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
                  Slow and needs the network. The .NET check evaluates project files, which
                  can run build logic from the repo: only use it on folders of repos you trust.
@@ -32,6 +33,7 @@ fn main() {
             // [settings] flags
 
             // [stash] flags
+            "--stashes" => {} // read below from std::env::args, so it needs no variable outside the markers
 
             // [remotes] flags
 
@@ -72,6 +74,12 @@ fn main() {
             }
         }
 // [stash] per repo output
+        if r.stashes > 0 && std::env::args().any(|a| a == "--stashes") {
+            match loose_ends::stashes(&r.path) {
+                Ok(list) => for s in list { println!("    stash@{{{}}}  {}  {}  ({} file(s))", s.index, s.date(), s.message, s.files) },
+                Err(e) => println!("    stashes: could not list: {e}"),
+            }
+        }
 
         // [remotes] per repo output
 

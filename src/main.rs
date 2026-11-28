@@ -81,6 +81,7 @@ enum Msg {
     // [navigation] messages
 
     // [stash] messages
+    Stash(gui::stash::StashMsg),
 
     // [remotes] messages
 
@@ -150,6 +151,7 @@ struct App {
     // [navigation] fields
 
     // [stash] fields
+    stash_view: Option<gui::stash::StashDialog>,
 
     // [remotes] fields
 
@@ -189,6 +191,7 @@ impl App {
             // [navigation] field init
 
             // [stash] field init
+            stash_view: None,
 
             // [remotes] field init
 
@@ -304,6 +307,7 @@ impl App {
                 // [navigation] message handling
 
                 // [stash] message handling
+                Msg::Stash(m) => self.stash_message(m),
 
                 // [remotes] message handling
 
@@ -588,6 +592,12 @@ impl eframe::App for App {
                                     // [backup] row menu items
 
                                     // [stash] row menu items
+                                    if ui.add_enabled(r.stashes > 0, egui::Button::new("Stashes…"))
+                                        .on_hover_text("See each stash as a patch, apply one, or drop one after saving a backup").clicked() {
+                                        let _ = self.tx.send(Msg::Stash(gui::stash::StashMsg::Open(r.path.clone())));
+                                        ui.ctx().request_repaint();
+                                        ui.close();
+                                    }
 
                                     // [remotes] row menu items
 
@@ -693,6 +703,7 @@ impl eframe::App for App {
         // [navigation] dialogs and windows
 
         // [stash] dialogs and windows
+        self.stash_dialog(ui.ctx());
 
         // [remotes] dialogs and windows
 
