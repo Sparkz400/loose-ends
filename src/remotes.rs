@@ -98,21 +98,23 @@ pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String>
     if !(env("GIT_SSH_COMMAND") || env("GIT_SSH") || own.iter().any(|(k, _)| k == "core.sshcommand")) {
         own.push(("core.sshCommand".into(), Some("ssh -o BatchMode=yes".into())));
     }
-    // A folder that is no repo; the ceiling stops git from looking for one above it.
+    // Last, so it wins even where the user allowed it: the URL may come from the repo, and ext:: runs a program.
+    own.push(("protocol.ext.allow".into(), Some("never".into())));
     let outside = std::env::temp_dir();
+    // ls-remote needs no repo; a git dir that does not exist means none is looked for (a shared /tmp may hold a .git).
+    let no_repo = outside.join("loose-ends-no-such-git-dir");
     Ok(names.lines().filter(|n| !n.is_empty()).map(|name| {
         let health = match crate::git(path, &["remote", "get-url", "--", name]) {
             Err(e) => RemoteHealth::Unreachable(e),
             Ok(url) => {
                 let url = from_repo(url.trim(), path);
                 let mut cmd = quiet("git");
-                cmd.current_dir(&outside).args(["ls-remote", "--heads", "--", &url]);
-                if let Some(up) = outside.parent() { cmd.env("GIT_CEILING_DIRECTORIES", up); }
+                cmd.current_dir(&outside).args(["ls-remote", "--heads", "--", &url]).env("GIT_DIR", &no_repo);
                 // The settings go in as `git -c` would (GIT_CONFIG_COUNT takes any key, '=' and all), so system and
                 // global config are not read again; a name that is no file reads as empty.
                 cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", outside.join("loose-ends-no-such-gitconfig"))
                     .env("GIT_CONFIG_COUNT", own.len().to_string());
-                for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"] { cmd.env_remove(v); }
+                for v in ["GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG_PARAMETERS"] { cmd.env_remove(v); }
                 for (i, (k, v)) in own.iter().enumerate() {
                     cmd.env(format!("GIT_CONFIG_KEY_{i}"), k);
                     // A key without `=` means true, as in a config file.
@@ -272,7 +274,9 @@ mod tests {
         // The user's own setting for this folder, as one keeps a per-repo login in the global config.
         let (global, work) = (d.join("global.gitconfig"), d.join("work.gitconfig"));
         std::fs::write(&work, format!("[credential]\n\thelper = \"!{}\"\n", run("user-ran"))).unwrap();
-        std::fs::write(&global, format!("[includeIf \"gitdir/i:{}/\"]\n\tpath = {}\n", at("repo"), work.to_string_lossy().replace('\\', "/"))).unwrap();
+        // The user allows ext:: for their own use; a URL from the repo still must not get it.
+        std::fs::write(&global, format!("[includeIf \"gitdir/i:{}/\"]\n\tpath = {}\n[protocol \"ext\"]\n\tallow = always\n",
+            at("repo"), work.to_string_lossy().replace('\\', "/"))).unwrap();
         // Again with GIT_SSH set (plink users), which git ranks below a core.sshCommand.
         for ssh in [None, Some("ssh")] {
             let _ = std::fs::remove_dir_all(d.join("user-ran"));
