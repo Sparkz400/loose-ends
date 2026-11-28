@@ -8,12 +8,12 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
   --unfinished   only repos with changes, untracked files, unpushed commits or stashes
   --stale DAYS   only repos with nothing unfinished and no commit for DAYS days
   --duplicates   only repos cloned from the same remote as another repo, with where
-  --local        list ignored files that are not build output (.env, local databases):
-                 git doesn't back them up, so they exist only on this disk
   --check-remotes
                  ask every remote whether it still exists (git ls-remote), so a repo whose
                  remote was deleted or moved stops looking pushed. Needs the network.
-  --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
+  --local        list ignored files that are not build output (.env, local databases):
+                 git doesn't back them up, so they exist only on this disk
+  --outdated    also check Cargo, npm and .NET projects in each repo and its subfolders.
                  Slow and needs the network. The .NET check evaluates project files, which
                  can run build logic from the repo: only use it on folders of repos you trust.
 
