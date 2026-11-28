@@ -16,7 +16,8 @@ For every repo below the folders you choose:
 
 - branch, changed and untracked files, commits not on any remote, stashes, and whether the branch is behind
 - how much space its build output takes, and what rebuilding it costs
-- linked **worktrees** grouped under their repo, with shared stashes and unpushed commits counted once
+- linked **worktrees** grouped under their repo, with shared stashes and unpushed commits counted once, and the group's total build output on the repo's row
+- **files that exist only on this disk**: ignored files that aren't build output (`.env`, local databases, notes). git doesn't back them up, so they're the real loss if the disk dies
 - **duplicate clones**: repos cloned from the same remote (https, ssh and `git@host:` spellings count as the same)
 - on request, outdated **Cargo**, **npm** and **.NET** dependencies, in the repo and up to 4 folder levels below it
 
@@ -24,7 +25,11 @@ For every repo below the folders you choose:
 
 - **Clean**: move chosen build folders to the trash (never a permanent delete). One repo at a time, or **Clean all stale** for repos with nothing unfinished and no commit for N days.
 - **Push**: push branches that are ahead, after a preview. Plain `git push`, never forced. Branches that diverged or whose upstream was deleted are skipped. Branches that don't exist on the remote yet start unticked.
-- **Archive**: for a repo whose work is all on a remote (no changes, untracked files, stashes, unpushed commits or linked worktrees), pack it into `<name>-<date>.tar.gz` in an archive folder, then move the repo folder to the trash. The archive holds the git history and every file except build output, including ignored files like `.env`. Before anything moves, the archive is read back and must contain every tracked file and the history. Restore with `tar -xzf`.
+- **Archive**: for a repo whose work is all on a remote (no changes, untracked files, stashes, unpushed commits or linked worktrees), pack it into `<name>-<date>.tar.gz` in an archive folder, then move the repo folder to the trash. The archive holds the git history and every file except build output, including ignored files like `.env`. Before anything moves, the archive is read back and must contain every tracked file and the history.
+- **Restore**: unpack an archive back to where the repo was, or to a folder you pick. The archive is checked first: every entry must sit inside its one repo folder, and the target folder must not exist yet.
+- **Tidy branches and worktrees**: delete local branches already merged into the default branch (`git branch -d`, which refuses anything unmerged), and remove merged worktrees that have no changes. The worktree folder goes to the trash, then `git worktree prune` runs. Branches whose remote branch was deleted but that still have unmerged commits are listed and kept.
+- **Fetch**: per repo or for all, `git fetch --all --prune`, so "behind" and "not pushed" match the remotes. Scans themselves never touch the network.
+- **Repair slow status**: a repo whose status times out (often large Git LFS files with outdated index entries) can let git re-check its files once and save the result, so later scans are fast.
 - **Weekly reminder**: on Windows, a Task Scheduler task opens the window on Mondays if build output exceeds a threshold. On Linux the window shows a crontab line to add.
 
 ![Push dialog listing a new branch, unticked by default](docs/push-dialog.png)
@@ -45,7 +50,7 @@ Additional guards:
 - Symlinks and junctions are not followed when sizing (pnpm-style `node_modules`).
 - On Windows, a folder too big for the Recycle Bin is refused and reported, not deleted. This is the behaviour of the `trash` crate, not something tested here with a real oversized folder.
 
-loose-ends never fetches, and it doesn't take git's index lock, so it doesn't interfere with an open IDE. It switches off `core.fsmonitor` on every git call, so a repo's own config can't make a scan run a program. Each git call has a time limit: a repo that takes longer than 30 s (for example huge Git LFS files with a stale index) shows as an error row instead of stalling the scan.
+loose-ends never fetches, and it doesn't take git's index lock, so it doesn't interfere with an open IDE. It switches off `core.fsmonitor` on every git call, so a repo's own config can't make a scan run a program. Each git call has a time limit: a repo that takes longer than 30 s (for example huge Git LFS files with a stale index) shows as an error row instead of stalling the scan. Rows appear as each repo is read, and a row can be acted on as soon as it is fresh; rows still waiting show the previous scan's results.
 
 ## Install
 
@@ -68,6 +73,7 @@ loose-ends-cli ~/code           # table
 loose-ends-cli --unfinished     # only repos with work that exists only here
 loose-ends-cli --stale 60       # only repos with nothing unfinished and no commit for 60 days
 loose-ends-cli --duplicates     # only repos cloned from the same remote as another, with where
+loose-ends-cli --local          # list files that exist only on this disk (.env, local databases)
 loose-ends-cli --outdated       # also check dependencies (slow, needs the network; see below)
 ```
 

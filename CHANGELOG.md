@@ -4,7 +4,25 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-11-28
+## [0.4.0] - 2026-11-28
+
+### Added
+- Rows appear as each repo is read, and can be acted on right away; one slow repo no longer holds back the list.
+- A repo with worktrees shows the group's total build output.
+- **Only here** column and `--local`: ignored files that aren't build output, which no remote backs up.
+- **Fetch** per repo and **Fetch all** (`git fetch --all --prune`).
+- **Tidy branches and worktrees**: merged branches (`git branch -d`) and merged, unchanged worktrees (folder to the trash, then `git worktree prune`), after a preview.
+- **Restore** archived repos, with a check that the archive holds exactly one repo folder.
+- **Repair slow status** for repos that time out.
+- CI runs clippy with warnings as errors; Dependabot keeps dependencies current.
+
+### Changed
+- Clean no longer re-reads the whole repo after moving folders, saving about a second per repo.
+
+### Fixed
+- Release packaging in CI built no binaries.
+
+## [0.3.0] - 2026-11-28 (not released separately)
 
 ### Added
 - **Archive** a repo whose work is all on a remote: packed to `<name>-<date>.tar.gz` without build output, read back and checked, then the repo folder goes to the trash.
@@ -31,5 +49,6 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Added
 - First version: per-repo git state and reclaimable build output, clean to the trash.
 
-[Unreleased]: https://github.com/Sparkz400/loose-ends/compare/v0.3.0...HEAD
-[0.3.0]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.3.0
+[Unreleased]: https://github.com/Sparkz400/loose-ends/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.4.0
+[0.3.0]: https://github.com/Sparkz400/loose-ends/commit/93c85b5

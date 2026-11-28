@@ -50,6 +50,9 @@ pub struct Repo {
     pub main_repo: Option<PathBuf>,
     pub last_commit: Option<i64>,
     pub junk: Vec<Junk>,
+    /// Ignored files and folders that are not build output (`.env`, local databases, notes):
+    /// git does not back them up, so they exist only on this disk.
+    pub local_files: Vec<Junk>,
     pub error: Option<String>,
 }
 
@@ -226,6 +229,8 @@ pub struct Status {
     pub junk: Vec<String>,
     /// Other folders ignored as a whole; build output may sit inside.
     pub ignored_dirs: Vec<String>,
+    /// Single ignored files, such as `.env`.
+    pub ignored_files: Vec<String>,
 }
 
 pub fn parse_status(out: &str) -> Status {
@@ -244,10 +249,12 @@ pub fn parse_status(out: &str) -> Status {
         } else if let Some(n) = t.strip_prefix("# stash ") {
             r.stashes = n.parse().unwrap_or(0);
         } else if let Some(p) = t.strip_prefix("! ") {
-            // Only whole ignored directories (trailing '/'); single ignored files are never junk.
+            // Only whole ignored directories (trailing '/') can be junk; single ignored files never are.
             if let Some(dir) = p.strip_suffix('/') {
                 let last = dir.rsplit('/').next().unwrap_or(dir);
                 if JUNK.contains(&last) { s.junk.push(dir.to_string()) } else { s.ignored_dirs.push(dir.to_string()) }
+            } else {
+                s.ignored_files.push(p.to_string());
             }
         } else if t.starts_with("? ") {
             r.untracked += 1;
@@ -290,6 +297,25 @@ pub fn dir_size(p: &Path) -> u64 {
     fs::read_dir(p).map_or(0, |es| es.flatten().par_bridge().map(|e| dir_size(&e.path())).sum())
 }
 
+/// OS and IDE clutter that is not worth listing as "only on this disk".
+const NOISE: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini", ".vs"];
+
+/// Ignored files, and ignored folders minus any build output inside them, with their sizes.
+fn local_files(repo: &Path, files: &[String], dirs: &[String], junk: &[Junk]) -> Vec<Junk> {
+    let keep = |rel: &&String| !NOISE.contains(&rel.rsplit('/').next().unwrap_or(rel));
+    let mut out: Vec<Junk> = files.iter().filter(keep).map(|rel| {
+        let p = repo.join(rel);
+        Junk { size: fs::symlink_metadata(&p).map_or(0, |m| m.len()), path: p }
+    }).collect();
+    out.extend(dirs.par_iter().filter(keep).filter_map(|rel| {
+        let p = repo.join(rel);
+        let inner: u64 = junk.iter().filter(|j| j.path.starts_with(&p)).map(|j| j.size).sum();
+        let size = dir_size(&p).saturating_sub(inner);
+        (size > 0).then_some(Junk { path: p, size })
+    }).collect::<Vec<_>>());
+    out
+}
+
 pub fn status(path: &Path) -> Repo {
     let mut r = match git(path, &["status", "--porcelain=v2", "--branch", "--show-stash", "--ignored", "-z"]) {
         Ok(out) => {
@@ -300,6 +326,7 @@ pub fn status(path: &Path) -> Repo {
             }
             let mut r = s.repo;
             r.junk = dirs.into_par_iter().map(|p| Junk { size: dir_size(&p), path: p }).collect();
+            r.local_files = local_files(path, &s.ignored_files, &s.ignored_dirs, &r.junk);
             r
         }
         Err(e) => Repo { error: Some(e), ..Default::default() },
@@ -320,9 +347,20 @@ pub fn status(path: &Path) -> Repo {
 }
 
 pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
-    let mut repos: Vec<Repo> = find_repos(roots).par_iter().map(|p| status(p)).collect();
+    let rows = std::sync::Mutex::new(Vec::new());
+    scan_each(roots, |r| rows.lock().unwrap().push(r));
+    let mut repos = rows.into_inner().unwrap();
+    repos.sort_by(|a, b| a.path.cmp(&b.path));
     link(&mut repos);
     repos
+}
+
+/// Like [`scan`], but hands over each repo as soon as it is read, so a slow repo doesn't hold
+/// back the others. Returns every repo path found. The caller runs [`link`] on its collection.
+pub fn scan_each(roots: &[PathBuf], on_repo: impl Fn(Repo) + Sync + Send) -> Vec<PathBuf> {
+    let paths = find_repos(roots);
+    paths.par_iter().for_each(|p| on_repo(status(p)));
+    paths
 }
 
 /// Everything that depends on more than one row: worktree groups and duplicate clones.
@@ -336,9 +374,8 @@ pub fn parse_remotes(out: &str) -> (u32, Option<String>) {
     let mut names: Vec<(&str, &str)> = Vec::new();
     for l in out.lines() {
         let mut f = l.split_whitespace();
-        if let (Some(n), Some(u)) = (f.next(), f.next()) {
-            if !names.iter().any(|x| x.0 == n) { names.push((n, u)) }
-        }
+        if let (Some(n), Some(u)) = (f.next(), f.next())
+            && !names.iter().any(|x| x.0 == n) { names.push((n, u)) }
     }
     let url = names.iter().find(|x| x.0 == "origin").or(names.first()).map(|x| x.1.to_string());
     (names.len() as u32, url)
@@ -410,8 +447,15 @@ pub fn clean(path: &Path, chosen: &[PathBuf]) -> (Repo, Result<(), String>) {
         return (fresh, Ok(()));
     }
     // On Windows the trash crate refuses (and reports) items too big for the Recycle Bin instead of deleting them.
-    let res = trash::delete_all(dirs).map_err(|e| format!("some folders were not moved to the trash (too big for the Recycle Bin, or in use): {e}"));
-    (status(path), res)
+    match trash::delete_all(&dirs) {
+        // Nothing else changed, so skip a second full status (about 1 s per repo on slow machines).
+        Ok(()) => {
+            let mut after = fresh.clone();
+            after.junk.retain(|j| !dirs.contains(&&j.path));
+            (after, Ok(()))
+        }
+        Err(e) => (status(path), Err(format!("some folders were not moved to the trash (too big for the Recycle Bin, or in use): {e}"))),
+    }
 }
 
 // ---- pushing ----
@@ -672,7 +716,164 @@ pub fn archive_to(path: &Path, dir: &Path) -> Result<PathBuf, String> {
     if !missing.is_empty() { return fail(format!("archive check failed, missing: {}", missing.join(", "))) }
     if !entries.contains(format!("{name}/.git/HEAD").as_str()) { return fail("archive check failed: git history missing".into()) }
     if let Some(e) = excluded.iter().find(|e| entries.contains(e.as_str())) { return fail(format!("archive check failed: {e} was not excluded")) }
+    // Remember where the repo lived, so Restore can put it back there.
+    let _ = fs::write(origin_file(&out), std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().as_bytes());
     Ok(out)
+}
+
+fn origin_file(archive: &Path) -> PathBuf {
+    let mut s = archive.as_os_str().to_owned();
+    s.push(".origin");
+    PathBuf::from(s)
+}
+
+#[derive(Clone, Debug)]
+pub struct ArchiveFile {
+    pub path: PathBuf,
+    pub size: u64,
+    /// Where the repo was when it was archived, if recorded.
+    pub origin: Option<PathBuf>,
+}
+
+/// The `.tar.gz` files in the archive folder, newest name first.
+pub fn list_archives(dir: &Path) -> Vec<ArchiveFile> {
+    let mut v: Vec<ArchiveFile> = fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tar.gz"))
+        .map(|e| {
+            let path = e.path();
+            let origin = fs::read_to_string(origin_file(&path)).ok().map(|s| PathBuf::from(s.trim()));
+            ArchiveFile { size: e.metadata().map_or(0, |m| m.len()), path, origin }
+        }).collect();
+    v.sort_by(|a, b| b.path.cmp(&a.path));
+    v
+}
+
+/// The single top-level folder of an archive, if every entry sits inside it and none escapes
+/// it (`..`, absolute paths). Anything else is not one of our archives and is not unpacked.
+pub fn archive_root(listing: &str) -> Option<String> {
+    let mut root: Option<&str> = None;
+    for l in listing.lines().filter(|l| !l.is_empty()) {
+        let l = l.trim_end_matches('/');
+        if l.starts_with('/') || l.contains('\\') || l.contains(':') || l.split('/').any(|c| c == ".." || c.is_empty()) {
+            return None;
+        }
+        let top = l.split('/').next()?;
+        if *root.get_or_insert(top) != top { return None; }
+    }
+    root.filter(|r| tar_safe(r) && *r != ".").map(String::from)
+}
+
+/// Unpack an archive into `dest_parent`, as `<dest_parent>/<folder in the archive>`.
+/// Refuses if that folder already exists or the archive has entries outside its one folder.
+pub fn restore(archive: &Path, dest_parent: &Path) -> Result<PathBuf, String> {
+    let listing = match run(tar().arg("-tzf").arg(archive), 3600)? {
+        (true, o, _) => o,
+        (false, _, e) => return Err(format!("could not read the archive: {}", e.trim())),
+    };
+    let root = archive_root(&listing).ok_or("not restored: the archive is not a single repo folder")?;
+    let dest_parent = std::path::absolute(dest_parent).map_err(|e| e.to_string())?;
+    let dest = dest_parent.join(&root);
+    if dest.exists() { return Err(format!("not restored: {} already exists", dest.display())) }
+    fs::create_dir_all(&dest_parent).map_err(|e| e.to_string())?;
+    match run(tar().arg("-xzf").arg(archive).arg("-C").arg(&dest_parent), 3600)? {
+        (true, _, _) => {}
+        (false, _, e) => return Err(format!("tar failed: {}", e.trim())),
+    }
+    git(&dest, &["rev-parse", "--git-dir"]).map_err(|e| format!("unpacked to {}, but git does not see a repo there: {e}", dest.display()))?;
+    Ok(dest)
+}
+
+// ---- fetch and repair ----
+
+/// `git fetch --all --prune`: brings "behind", "not pushed" and deleted remote branches up to date.
+pub fn fetch(path: &Path) -> Result<(), String> {
+    git_with_limit(path, &["fetch", "--all", "--prune", "--quiet"], NETWORK_SECS).map(|_| ())
+}
+
+/// For a repo whose status times out: let git re-check file timestamps once and save the result
+/// in the index (what a normal `git status` does, but a scan doesn't, to stay out of the IDE's way).
+pub fn repair_index(path: &Path) -> Result<(), String> {
+    git_with_limit(path, &["update-index", "-q", "--refresh"], 1800).map(|_| ())
+}
+
+// ---- branch and worktree cleanup ----
+
+#[derive(Clone, Debug, Default)]
+pub struct Cleanup {
+    /// What "merged" is measured against, such as `origin/main`.
+    pub base: String,
+    /// Local branches fully merged into `base`, not checked out anywhere.
+    pub branches: Vec<String>,
+    /// Branches whose remote branch was deleted but which are not merged: kept, shown for information.
+    pub kept: Vec<String>,
+    /// Linked worktrees whose commit is merged into `base` and which have no changes: (folder, branch).
+    pub worktrees: Vec<(PathBuf, Option<String>)>,
+    /// Worktree entries whose folder is gone; `git worktree prune` removes them.
+    pub stale: usize,
+}
+
+fn is_ancestor(repo: &Path, commit: &str, base: &str) -> bool {
+    git(repo, &["merge-base", "--is-ancestor", commit, base]).is_ok()
+}
+
+/// What can safely go: merged branches and merged, unchanged worktrees.
+pub fn cleanup_candidates(path: &Path) -> Result<Cleanup, String> {
+    let base = git(path, &["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"]).ok()
+        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        .or_else(|| ["main", "master"].iter().find(|b| git(path, &["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")]).is_ok()).map(|b| b.to_string()))
+        .ok_or("no default branch found (no origin/HEAD, main or master)")?;
+    let base_local = base.rsplit('/').next().unwrap_or(&base).to_string();
+    let current = git(path, &["branch", "--show-current"])?.trim().to_string();
+
+    // Worktrees: the first entry is this checkout; the others are linked worktrees.
+    let mut c = Cleanup { base: base.clone(), ..Default::default() };
+    let mut checked_out = vec![current.clone(), base_local.clone()];
+    let list = git(path, &["worktree", "list", "--porcelain"])?;
+    for (i, block) in list.split("\n\n").filter(|b| !b.trim().is_empty()).enumerate() {
+        let field = |k: &str| block.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+        let branch = field("branch refs/heads/");
+        if let Some(b) = &branch { checked_out.push(b.clone()) }
+        if i == 0 { continue }
+        if block.lines().any(|l| l.starts_with("prunable")) { c.stale += 1; continue }
+        let (Some(dir), Some(head)) = (field("worktree "), field("HEAD ")) else { continue };
+        let dir = PathBuf::from(dir);
+        let wt = status(&dir);
+        if wt.error.is_none() && !wt.dirty() && is_ancestor(path, &head, &base) {
+            c.worktrees.push((dir, branch));
+        }
+    }
+    let merged: Vec<String> = git(path, &["branch", "--format=%(refname:short)", "--merged", &base])?
+        .lines().map(str::to_string).collect();
+    for l in git(path, &["for-each-ref", "--format=%(refname:short)%09%(upstream:track)", "refs/heads"])?.lines() {
+        let (name, track) = l.split_once('\t').unwrap_or((l, ""));
+        if checked_out.iter().any(|b| b == name) { continue }
+        if merged.iter().any(|m| m == name) { c.branches.push(name.to_string()) }
+        else if track == "[gone]" { c.kept.push(name.to_string()) }
+    }
+    Ok(c)
+}
+
+/// Remove the chosen worktrees and branches, but only those a fresh check still offers.
+/// Worktree folders go to the trash (with any ignored files in them), then `git worktree prune`;
+/// their branches and the chosen branches are deleted with `git branch -d`, which refuses unmerged ones.
+pub fn apply_cleanup(path: &Path, branches: &[String], worktrees: &[PathBuf]) -> Vec<String> {
+    let fresh = match cleanup_candidates(path) {
+        Ok(c) => c,
+        Err(e) => return vec![e],
+    };
+    let mut errors = Vec::new();
+    let mut delete: Vec<String> = fresh.branches.iter().filter(|b| branches.contains(b)).cloned().collect();
+    for (dir, branch) in fresh.worktrees.iter().filter(|(d, _)| worktrees.contains(d)) {
+        match trash::delete(dir) {
+            Ok(()) => delete.extend(branch.clone()),
+            Err(e) => errors.push(format!("{}: not moved to the trash: {e}", dir.display())),
+        }
+    }
+    if let Err(e) = git(path, &["worktree", "prune"]) { errors.push(format!("worktree prune: {e}")) }
+    for b in delete {
+        if let Err(e) = git(path, &["branch", "-d", &b]) { errors.push(format!("{b}: {e}")) }
+    }
+    errors
 }
 
 /// [`archive_to`], then move the repo folder to the trash. The archive stays if the move fails.
@@ -810,7 +1011,7 @@ mod tests {
 
         let repos = scan(&[d.clone(), other.clone()]);
         let a = repos.iter().find(|r| r.path == d).unwrap();
-        assert_eq!(a.clones, [other.clone()]);
+        assert_eq!(a.clones, std::slice::from_ref(&other));
         assert!(a.state().contains("1 other clone"));
 
         // A linked worktree blocks archiving, since moving the repo would break it.
@@ -834,12 +1035,92 @@ mod tests {
     }
 
     #[test]
+    fn archive_listing_must_be_one_safe_folder() {
+        assert_eq!(archive_root("repo/\nrepo/a.txt\nrepo/.git/HEAD\n").as_deref(), Some("repo"));
+        for bad in ["repo/a\nother/b", "../x", "repo/../../x", "/etc/passwd", "repo/a\nC:/x", "-rf/a", "repo//a"] {
+            assert_eq!(archive_root(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn archive_restore_fetch_and_repair() {
+        let d = fixture("restore", &["a.txt", "target/x"], "target/\n.env\n");
+        fs::write(d.join(".env"), "S=1").unwrap();
+        let remote = d.with_extension("remote.git");
+        let other = d.with_extension("other");
+        let out_dir = d.with_extension("archives");
+        let back = d.with_extension("back");
+        for p in [&remote, &other, &out_dir, &back] { let _ = fs::remove_dir_all(p); }
+        sh(&d, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(&d, &["push", "-q", "-u", "origin", "main"]);
+
+        // Fetch: a commit pushed from another clone shows up as "behind" only after fetching.
+        sh(&d, &["clone", "-q", remote.to_str().unwrap(), other.to_str().unwrap()]);
+        sh(&other, &["commit", "-q", "--allow-empty", "-m", "from elsewhere"]);
+        sh(&other, &["push", "-q"]);
+        assert_eq!(status(&d).behind, 0);
+        fetch(&d).unwrap();
+        assert_eq!(status(&d).behind, 1);
+        repair_index(&d).unwrap();
+
+        // Archive, then restore into another folder: same files, history and .env, no build output.
+        let arc = archive_to(&d, &out_dir).unwrap();
+        let listed = list_archives(&out_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].origin.as_deref().map(|o| o.ends_with(d.file_name().unwrap())), Some(true));
+        let restored = restore(&arc, &back).unwrap();
+        assert_eq!(restored, std::path::absolute(&back).unwrap().join(d.file_name().unwrap()));
+        assert_eq!(fs::read_to_string(restored.join(".env")).unwrap(), "S=1");
+        assert!(restored.join("a.txt").exists() && !restored.join("target").exists());
+        assert_eq!(status(&restored).branch, "main");
+        assert!(restore(&arc, &back).unwrap_err().contains("already exists"));
+        for p in [&d, &remote, &other, &out_dir, &back] { let _ = fs::remove_dir_all(p); }
+    }
+
+    #[test]
+    fn cleanup_offers_only_merged_and_unchanged() {
+        let d = fixture("cleanup", &["a.txt"], "");
+        let remote = d.with_extension("remote.git");
+        let _ = fs::remove_dir_all(&remote);
+        sh(&d, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        sh(&d, &["push", "-q", "-u", "origin", "main"]);
+        sh(&d, &["remote", "set-head", "origin", "main"]);
+        sh(&d, &["branch", "merged-one"]);                       // same commit as main: merged
+        sh(&d, &["switch", "-q", "-c", "work-in-progress"]);
+        sh(&d, &["commit", "-q", "--allow-empty", "-m", "wip"]);  // not merged: must stay
+        sh(&d, &["switch", "-q", "main"]);
+        let wt_done = d.with_extension("wt-done");
+        let wt_dirty = d.with_extension("wt-dirty");
+        for p in [&wt_done, &wt_dirty] { let _ = fs::remove_dir_all(p); }
+        sh(&d, &["worktree", "add", "-q", "-b", "done", wt_done.to_str().unwrap()]);
+        sh(&d, &["worktree", "add", "-q", "-b", "busy", wt_dirty.to_str().unwrap()]);
+        fs::write(wt_dirty.join("new.txt"), "x").unwrap();        // untracked file: must stay
+
+        let c = cleanup_candidates(&d).unwrap();
+        assert_eq!(c.base, "origin/main");
+        assert_eq!(c.branches, ["merged-one"]);
+        assert_eq!(c.worktrees.iter().map(|w| w.1.as_deref()).collect::<Vec<_>>(), [Some("done")]);
+
+        // Asking for more than offered changes nothing beyond the fresh candidates.
+        let errors = apply_cleanup(&d, &["merged-one".into(), "work-in-progress".into(), "main".into()], &[wt_done.clone(), wt_dirty.clone()]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!wt_done.exists() && wt_dirty.exists());
+        let left = git(&d, &["branch", "--format=%(refname:short)"]).unwrap();
+        let mut left: Vec<&str> = left.lines().collect();
+        left.sort();
+        assert_eq!(left, ["busy", "main", "work-in-progress"]);
+        for p in [&d, &remote, &wt_dirty] { let _ = fs::remove_dir_all(p); }
+    }
+
+    #[test]
     fn slow_commands_are_stopped() {
         let mut slow = if cfg!(windows) { let mut c = quiet("ping"); c.args(["-n", "6", "127.0.0.1"]); c } else { let mut c = quiet("sleep"); c.arg("5"); c };
         let t = std::time::Instant::now();
         assert!(run(&mut slow, 1).unwrap_err().contains("longer than 1 s"));
         assert!(t.elapsed().as_secs() < 4);
-        assert!(run(&mut quiet("git").arg("--version"), 10).unwrap().1.starts_with("git version"));
+        assert!(run(quiet("git").arg("--version"), 10).unwrap().1.starts_with("git version"));
     }
 
     fn sh(dir: &Path, args: &[&str]) {
@@ -887,6 +1168,14 @@ mod tests {
 
         let r = status(&d);
         assert_eq!(rel(&r), ["local/tool/node_modules", "target", "web/node_modules"]);
+        // .env and local/ (minus its node_modules) exist only on this disk; vendor/ holds a nested clone.
+        let mut local: Vec<(String, u64)> = r.local_files.iter()
+            .map(|j| (j.path.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/"), j.size)).collect();
+        local.sort();
+        let names: Vec<&str> = local.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(names, [".env", "local", "vendor"]);
+        assert_eq!((local[0].1, local[1].1), (8, 1)); // local/ counts notes.txt, not its node_modules
+        assert!(local[2].1 > 2); // vendor/ includes the nested clone's own .git
         assert!(r.junk_bytes() > 0 && !r.dirty());
 
         fs::write(d.join("new.txt"), "untracked").unwrap();

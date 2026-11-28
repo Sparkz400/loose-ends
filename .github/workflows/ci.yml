@@ -23,11 +23,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Linux windowing libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
       - name: Test
         run: cargo test --release
+      - name: Build
+        run: cargo build --release
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
