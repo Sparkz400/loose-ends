@@ -141,6 +141,7 @@ A weekly backup can run on Mondays at 10:05 and covers every repo below the scan
 
 ## Known limits
 
+- **Very deep folders:** the repo search stops 64 folder levels below a scan folder.
 - **Repos inside repos:** repos nested inside another repo's folder (other than worktrees and submodules) are not found.
 - **Dependency checks:** projects deeper than 4 folder levels are not found. npm workspaces may be reported once per package. The .NET check runs a restore, which writes to `obj/`.
 - **Archive:** a repo folder too big for the Recycle Bin is not moved. The archive stays, and the message says to Clean the repo first.
@@ -150,7 +151,7 @@ A weekly backup can run on Mondays at 10:05 and covers every repo below the scan
 - **Backup on Linux:** file names go on `tar`'s command line, so a backup of more than about 30,000 single ignored files (such as an in-tree kernel build) fails with "Argument list too long".
 - **Clones deep inside build folders:** a repo more than two folders below a build-named folder (`target/a/b/clone`) is not seen, so that folder counts as build output.
 - **Faster rescans:** a change is seen through modified times and sizes. An edit that keeps both (within the clock's resolution on FAT drives, or a file still held open on NTFS) shows once anything else in the repo changes. A repo with folders more than 64 levels deep is read by git on every scan.
-- **Check remotes:** Archive goes by the last check, so a remote deleted since then is not noticed until you check again. On Linux a remote on a drive that is not mounted looks deleted. An ssh command, `git://` proxy or credential helper named in a repo's own config is not run (only yours from the global and system config are), so a repo set up with its own ssh key (`core.sshCommand` in `.git/config`) may show a login failure; set it from your global config (an `includeIf` section) instead.
+- **Check remotes:** Archive goes by the last check, so a remote deleted since then is not noticed until you check again. On Linux a remote on a drive that is not mounted looks deleted. The check uses only your own git settings (system, global, and `includeIf` sections that match the repo); from a repo's own `.git/config` it takes nothing but the remote URLs, so no program named there runs. A repo set up with its own ssh key or login in `.git/config` may therefore show a login failure, or "not found" on a host that hides private repos (GitHub); set it from your global config with an `includeIf` section instead.
 - **Window icon on Linux:** under Wayland the dock shows a generic icon. Wayland takes it from a `.desktop` file, which the release does not ship.
 - **No macOS support.**
 

@@ -80,7 +80,7 @@ impl App {
                 // Only the visible lines are laid out, so a long patch stays smooth.
                 let lines: Vec<&str> = d.patch.lines().collect();
                 let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-                ui.vertical(|ui| egui::ScrollArea::both().id_salt("stash patch").min_scrolled_width(620.0).max_width(720.0).max_height(440.0).auto_shrink(false)
+                ui.vertical(|ui| egui::ScrollArea::both().id_salt("stash patch").min_scrolled_width((ctx.content_rect().width() - 380.0).clamp(200.0, 620.0)).max_width(720.0).max_height(440.0).auto_shrink(false)
                     .show_rows(ui, row_height, lines.len(), |ui, rows| {
                         for l in &lines[rows] {
                             ui.add(egui::Label::new(egui::RichText::new(*l).monospace()).extend());

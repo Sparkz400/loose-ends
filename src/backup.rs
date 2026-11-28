@@ -117,8 +117,6 @@ struct Entry {
 fn walk(path: &Path, name: String, skip: &[String], e: &mut Entry) {
     // Another user's files (a Docker volume, a root-owned key) or a locked one.
     let unreadable = |e: &mut Entry, name: String| { e.unreadable.get_or_insert(format!("{name} cannot be read")); };
-    // Each level costs stack; an unpacked archive can nest thousands deep.
-    if name.matches('/').count() > 256 { return e.left_out.push((name, "nested more than 256 folders deep")) }
     let Ok(m) = fs::symlink_metadata(path) else { return unreadable(e, name) };
     if m.file_type().is_symlink() {
         return e.left_out.push((name, "a link; what it points to is not backed up"));
@@ -134,6 +132,9 @@ fn walk(path: &Path, name: String, skip: &[String], e: &mut Entry) {
         (e.files, e.bytes) = (e.files + 1, e.bytes + m.len());
         return;
     }
+    // Each level costs stack (a debug build overflowed near 256), and an unpacked archive can nest thousands deep:
+    // such a folder is left out whole, as one exclude.
+    if name.matches('/').count() >= 128 { return e.left_out.push((name, "more than 128 folders deep")) }
     let Ok(rd) = fs::read_dir(path) else { return unreadable(e, name) };
     for d in rd.flatten() {
         let file = d.file_name();
@@ -517,6 +518,23 @@ mod tests {
         let b = backup_local_files(std::slice::from_ref(&app), &out).unwrap();
         assert!(listing(&b.archive).lines().any(|l| l == "app/.pgdata/PG_VERSION"));
         assert!(b.skipped.iter().any(|s| s.starts_with("app/.pgdata/.s.PGSQL.5432 (a socket")), "{:?}", b.skipped);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_very_deep_folder_is_left_out_whole() {
+        let root = fixture_root("deep");
+        let (app, out) = (root.join("app"), root.join("out"));
+        repo(&app, &[("a.txt", "x"), ("local/notes.txt", "n")], "local/\n");
+        let leaf = (0..200).fold(app.join("local"), |p, _| p.join("d"));
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("deep.txt"), "x").unwrap();
+        let b = backup_local_files(std::slice::from_ref(&app), &out).unwrap();
+        assert!(listing(&b.archive).lines().any(|l| l == "app/local/notes.txt"));
+        let deep: Vec<&String> = b.skipped.iter().filter(|s| s.contains("folders deep")).collect();
+        assert_eq!(deep.len(), 1, "{:?}", b.skipped);
+        fs::remove_file(leaf.join("deep.txt")).unwrap();
+        for p in leaf.ancestors().take_while(|p| p.starts_with(app.join("local"))) { let _ = fs::remove_dir(p); }
         let _ = fs::remove_dir_all(&root);
     }
 
