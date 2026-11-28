@@ -41,7 +41,7 @@ jobs:
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: tar czf ${{ matrix.archive }} -C target/release loose-ends loose-ends-cli -C ../.. README.md LICENSE
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.archive }}
           path: ${{ matrix.archive }}
