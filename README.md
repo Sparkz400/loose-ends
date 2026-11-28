@@ -75,6 +75,7 @@ loose-ends-cli --stale 60       # only repos with nothing unfinished and no comm
 loose-ends-cli --duplicates     # only repos cloned from the same remote as another, with where
 loose-ends-cli --local          # list files that exist only on this disk (.env, local databases)
 loose-ends-cli --outdated       # also check dependencies (slow, needs the network; see below)
+loose-ends-cli --backup ~/backups ~/code   # back up the files that exist only on this disk (see below)
 ```
 
 Separate several folders in the window with `;` on Windows and `:` on Linux.
@@ -87,12 +88,24 @@ Checking dependencies runs `cargo update --dry-run`, `npm outdated` and `dotnet 
 
 Only check repos you trust. In the window it runs one repo at a time, when you click **Check**.
 
+### Backing up files that exist only here
+
+**Back up local files…** (toolbar, or a row's **More** menu) and `loose-ends-cli --backup DIR` pack the **Only here** files of the chosen repos into `DIR/loose-ends-backup-YYYY-MM-DD-HHMM.tar.gz`. The default folder is `~/loose-ends-backups`, and the time in the name is UTC.
+- Inside the archive, each repo is a folder with its folder name. Repos that share a name get their parent folders too, such as `work/app/` and `old/app/`.
+- Each repo is read fresh. Build output inside an included folder (`local/tool/node_modules`) is left out. The archive is read back, and it is deleted if an entry is missing.
+- An existing backup is never overwritten. The backup folder must not be inside a git repo, where the archive could be committed.
+- Names tar would misread (leading `-` or `@`, wildcard characters, and on Windows non-ASCII) are left out and reported, not dropped silently.
+- **The archive holds secrets** such as `.env` files and keys, unencrypted. Keep it on an encrypted or offline drive. On Linux it is readable only by you (`0600`).
+
+A weekly backup can run on Mondays at 10:05 and covers every repo below the scanned folders. On Windows, a Task Scheduler task `loose-ends-backup` runs `loose-ends --backup DIR FOLDERS…`, which opens no window. On Linux the dialog shows a crontab line. Problems of the weekly run go to `last-backup-error.txt` in the backup folder.
+
 ## Known limits
 
 - **Repos inside repos:** repos nested inside another repo's folder (other than worktrees and submodules) are not found.
 - **Dependency checks:** projects deeper than 4 folder levels are not found. npm workspaces may be reported once per package. The .NET check runs a restore, which writes to `obj/`.
 - **Archive:** a repo folder too big for the Recycle Bin is not moved. The archive stays, and the message says to Clean the repo first.
 - **Linux reminder:** the reminder is a crontab line you add yourself. Cron needs `DISPLAY` to open a window.
+- **Backup on Windows:** Windows' own `tar` fails on some file names outside the system code page, and the backup then stops with an error. Build output more than 3 folders deep inside an ignored folder is backed up too.
 - **No macOS support.**
 
 ## Contributing
