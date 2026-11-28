@@ -84,6 +84,8 @@ enum Msg {
     // [stash] messages
 
     // [remotes] messages
+    /// A row's menu asked to check these repos' remotes (the menu cannot start a job itself).
+    CheckRemotes(Vec<PathBuf>),
 
     // [overview] messages
 
@@ -157,6 +159,7 @@ struct App {
     // [stash] fields
 
     // [remotes] fields
+    only_remote_problems: bool,
 
     // [overview] fields
 
@@ -197,6 +200,7 @@ impl App {
             // [stash] field init
 
             // [remotes] field init
+            only_remote_problems: false,
 
             // [overview] field init
 
@@ -240,6 +244,7 @@ impl App {
         for fresh in rows {
             match self.repos.iter_mut().find(|r| r.path == fresh.path) {
                 // [remotes] carry over fields from the old row
+                Some(r) if r.remotes_checked_at.is_some() => *r = loose_ends::carry_remote_health(r, fresh),
 
                 Some(r) => *r = fresh,
                 None => self.repos.push(fresh),
@@ -317,6 +322,7 @@ impl App {
                 // [stash] message handling
 
                 // [remotes] message handling
+                Msg::CheckRemotes(repos) => self.check_remotes(repos),
 
                 // [overview] message handling
 
@@ -368,6 +374,7 @@ impl App {
         let mut shown: Vec<&Repo> = self.repos.iter()
             .filter(|r| (!self.only_unfinished || r.unfinished()) && (!self.only_junk || r.junk_bytes() > 0) && (!self.only_clones || !r.clones.is_empty()))
             .collect();
+        shown.retain(|r| !self.only_remote_problems || r.remote_problem());
         // Rank groups by their combined value, keep worktrees under their repo.
         let groups = self.groups();
         let mut group_last: HashMap<&Path, i64> = HashMap::new();
@@ -466,6 +473,10 @@ impl eframe::App for App {
                 self.settings_button(ui, idle);
 
                 // [remotes] toolbar buttons
+                let checkable: Vec<PathBuf> = self.repos.iter().filter(|r| r.main_repo.is_none() && r.remotes > 0).map(|r| r.path.clone()).collect();
+                if ui.add_enabled(idle && !checkable.is_empty(), egui::Button::new("Check remotes"))
+                    .on_hover_text("git ls-remote against every remote of every repo, in parallel, to find remotes that were deleted or moved. Never asks for a password. Uses the network.")
+                    .clicked() { self.check_remotes(checkable); }
 
                 // [overview] toolbar buttons
 
@@ -491,6 +502,8 @@ impl eframe::App for App {
                 // [navigation] filter row
 
                 // [remotes] filter row
+                ui.checkbox(&mut self.only_remote_problems, "Only remote problems")
+                    .on_hover_text("Repos whose last remote check found a remote that is gone, refused the login or did not answer");
 
 
                 ui.separator();
@@ -603,6 +616,13 @@ impl eframe::App for App {
                                     // [stash] row menu items
 
                                     // [remotes] row menu items
+                                    let checked = r.remotes_checked_at.map_or("never checked".to_string(), |t| format!("last checked {} min ago", (now() - t) / 60));
+                                    if ui.add_enabled(main && r.remotes > 0, egui::Button::new("Check remote"))
+                                        .on_hover_text(format!("git ls-remote: does each remote of this repo still exist? Uses the network. ({checked})")).clicked() {
+                                        let _ = self.tx.send(Msg::CheckRemotes(vec![r.path.clone()]));
+                                        ui.ctx().request_repaint();
+                                        ui.close();
+                                    }
 
 
                                     if ui.add_enabled(main && r.remotes > 0, egui::Button::new("Fetch"))
@@ -876,7 +896,8 @@ impl App {
         if yes {
             self.archiving = None;
             let dir = PathBuf::from(&self.archive_dir);
-            self.job("Archiving…", move || Msg::Archived(repo.clone(), archive(&repo, &dir)));
+            let last_check = r.remote_health.clone();
+            self.job("Archiving…", move || Msg::Archived(repo.clone(), archive(&repo, &dir, &last_check)));
         } else if no || modal.should_close() {
             self.archiving = None;
         }

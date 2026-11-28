@@ -11,6 +11,7 @@ mod settings;
 // [stash] module
 
 // [remotes] module
+mod remotes;
 
 // [overview] module
 
