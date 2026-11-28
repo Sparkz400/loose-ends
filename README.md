@@ -1,5 +1,9 @@
 # loose-ends
 
+[![CI](https://github.com/Sparkz400/loose-ends/actions/workflows/ci.yml/badge.svg)](https://github.com/Sparkz400/loose-ends/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Sparkz400/loose-ends)](https://github.com/Sparkz400/loose-ends/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Find the loose ends across all your git repos: uncommitted changes, commits that were never pushed, forgotten stashes, and the gigabytes of build output (`target/`, `node_modules/`, Unity `Library/`, …) sitting in projects you haven't touched in months.
 
 ![loose-ends showing six repos with their state and reclaimable build output](docs/screenshot.png)
@@ -84,6 +88,10 @@ Only check repos you trust. In the window it runs one repo at a time, when you c
 - **Archive:** a repo folder too big for the Recycle Bin is not moved. The archive stays, and the message says to Clean the repo first.
 - **Linux reminder:** the reminder is a crontab line you add yourself. Cron needs `DISPLAY` to open a window.
 - **No macOS support.**
+
+## Contributing
+
+Issues and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md). Changes are listed in the [CHANGELOG](CHANGELOG.md).
 
 ## License
 

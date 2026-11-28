@@ -4,6 +4,10 @@ version = "0.3.0"
 edition = "2024"
 description = "Find unfinished git work and reclaimable build junk across all your repos"
 license = "MIT"
+repository = "https://github.com/Sparkz400/loose-ends"
+readme = "README.md"
+keywords = ["git", "cleanup", "disk-space", "developer-tools", "repositories"]
+categories = ["command-line-utilities", "development-tools", "filesystem"]
 
 [dependencies]
 eframe = { version = "0.37", features = ["persistence"] }
