@@ -64,12 +64,12 @@ pub fn classify(stderr: &str) -> RemoteHealth {
 }
 
 /// `git ls-remote --heads` against every remote of the repo, never asking for a password.
-pub fn check_remotes(path: &Path) -> Vec<(String, RemoteHealth)> {
-    let Ok(names) = crate::git(path, &["remote"]) else { return vec![] };
+pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String> {
+    let names = crate::git(path, &["remote"])?;
     // A user's own ssh setup (plink, a wrapper) wins; BatchMode only replaces git's default `ssh`.
     let own_ssh = ["GIT_SSH_COMMAND", "GIT_SSH"].iter().any(|v| std::env::var_os(v).is_some())
         || crate::git(path, &["config", "--get", "core.sshCommand"]).is_ok();
-    names.lines().filter(|n| !n.is_empty()).map(|name| {
+    Ok(names.lines().filter(|n| !n.is_empty()).map(|name| {
         // Same flags as `git_with_limit`, which cannot set the extra variables.
         let mut cmd = quiet("git");
         cmd.arg("-C").arg(path).args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
@@ -83,21 +83,34 @@ pub fn check_remotes(path: &Path) -> Vec<(String, RemoteHealth)> {
             Err(e) => RemoteHealth::Unreachable(e),
         };
         (name.to_string(), health)
-    }).collect()
+    }).collect())
 }
 
 /// [`check_remotes`] for every main repo, in parallel. Worktrees share their repo's remotes.
 pub fn check_all_remotes(repos: &mut [Repo]) {
-    repos.par_iter_mut().filter(|r| r.main_repo.is_none() && r.remotes > 0).for_each(|r| {
-        r.remote_health = check_remotes(&r.path);
-        r.remotes_checked_at = Some(now());
+    repos.par_iter_mut().filter(|r| r.main_repo.is_none() && r.remotes > 0).for_each(|r| match check_remotes(&r.path) {
+        Ok(h) => (r.remote_health, r.remotes_checked_at) = (h, Some(now())),
+        // Not stamped as checked, so the window keeps the last real check (see `carry_remote_health`).
+        Err(e) => { r.error.get_or_insert(format!("could not list the remotes: {e}")); }
     });
 }
 
-/// A fresh scan row has no remote health: keep the old row's while the remotes look the same.
-// shortcut: compares only origin's URL and the number of remotes, so a changed URL of another remote keeps its old health; store every remote URL on Repo if that matters.
-pub fn keeps_remote_health(old: &Repo, fresh: &Repo) -> bool {
-    fresh.remotes_checked_at.is_none() && old.origin == fresh.origin && old.remotes == fresh.remotes
+/// The row that replaces `old` (same repo) with `fresh`. A fresh scan row has no remote health, so it
+/// keeps the old row's. A newer check wins, except that a login or network failure never clears a
+/// remote found gone: only Ok, a changed origin URL or removing that remote does.
+// shortcut: compares only origin's URL, so another remote whose URL changed keeps its old health until the next check; store every remote URL on Repo if that matters.
+pub fn carry_remote_health(old: &Repo, mut fresh: Repo) -> Repo {
+    // No remotes left: nothing could ever re-check the old entries.
+    if old.origin != fresh.origin || fresh.remotes == 0 { return fresh }
+    if fresh.remotes_checked_at <= old.remotes_checked_at {
+        (fresh.remote_health, fresh.remotes_checked_at) = (old.remote_health.clone(), old.remotes_checked_at);
+    } else {
+        for (name, h) in &mut fresh.remote_health {
+            let was_gone = old.remote_health.iter().find(|o| &o.0 == name).filter(|o| matches!(o.1, RemoteHealth::NotFound(_)));
+            if let (RemoteHealth::AuthFailed(_) | RemoteHealth::Unreachable(_), Some(o)) = (&h, was_gone) { *h = o.1.clone() }
+        }
+    }
+    fresh
 }
 
 #[cfg(test)]
@@ -133,6 +146,11 @@ mod tests {
         let st = r.state();
         assert!(st.contains("remote 'gone' not found") && st.contains("remote 'web' unreachable") && !st.contains("'ok'"), "{st}");
         assert!(r.remote_gone() && r.unfinished());
+
+        // git itself failing is not a check: no stamp, and an error instead of "all fine".
+        let mut rows = vec![Repo { path: d.join("missing"), remotes: 1, ..Default::default() }];
+        check_all_remotes(&mut rows);
+        assert!(rows[0].remotes_checked_at.is_none() && rows[0].error.as_deref().is_some_and(|e| e.contains("could not list the remotes")));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -174,11 +192,27 @@ mod tests {
         assert!(gone.state().contains("remote 'origin' not found"));
         let offline = Repo { remote_health: health(RemoteHealth::Unreachable("x".into())), ..ok.clone() };
         assert!(crate::archive_blocker(&offline).is_none() && !offline.unfinished() && offline.remote_problem());
+        // archive's own re-check reads git, which knows nothing about remote health: the row's last check must refuse.
+        // A missing folder, so a broken check fails on git's error instead of moving anything to the trash.
+        let res = crate::archive(&gone.path, &std::env::temp_dir(), &gone.remote_health);
+        assert!(res.as_ref().is_err_and(|e| e.contains("remote 'origin' no longer exists")), "{res:?}");
 
-        // A fresh scan row keeps the old health only while the remotes are the same.
-        assert!(keeps_remote_health(&gone, &ok));
-        assert!(!keeps_remote_health(&gone, &Repo { origin: Some("h/o/moved".into()), ..ok.clone() }));
-        assert!(!keeps_remote_health(&gone, &Repo { remotes: 2, ..ok.clone() }));
-        assert!(!keeps_remote_health(&gone, &Repo { remotes_checked_at: Some(9), ..ok.clone() }), "a newer check wins");
+        // A fresh scan row keeps the old health, also after a remote was added.
+        let carried = |fresh: Repo| carry_remote_health(&gone, fresh);
+        assert!(carried(ok.clone()).remote_gone() && carried(ok.clone()).remotes_checked_at == Some(5));
+        assert!(carried(Repo { remotes: 2, ..ok.clone() }).remote_gone(), "adding a remote keeps the known result");
+        assert!(carried(Repo { remote_health: health(RemoteHealth::Ok), remotes_checked_at: Some(4), ..ok.clone() }).remote_gone(), "an older check loses");
+        // A moved origin or no remotes at all: the old result is about something else.
+        assert!(!carried(Repo { origin: Some("h/o/moved".into()), ..ok.clone() }).remote_gone());
+        assert!(!carried(Repo { remotes: 0, ..ok.clone() }).remote_gone());
+        // A newer check: only a conclusive answer clears "not found".
+        let checked = |h: Vec<(String, RemoteHealth)>| carried(Repo { remote_health: h, remotes_checked_at: Some(9), ..ok.clone() });
+        for inconclusive in [RemoteHealth::Unreachable("offline".into()), RemoteHealth::AuthFailed("token expired".into())] {
+            let r = checked(health(inconclusive));
+            assert!(r.remote_gone() && crate::archive_blocker(&r).is_some() && r.remotes_checked_at == Some(9));
+        }
+        assert!(!checked(health(RemoteHealth::Ok)).remote_gone());
+        let other = checked(vec![("upstream".into(), RemoteHealth::Unreachable("x".into()))]);
+        assert!(!other.remote_gone() && other.remote_health.len() == 1, "a removed remote's entry goes");
     }
 }

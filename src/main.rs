@@ -235,9 +235,7 @@ impl App {
         for fresh in rows {
             match self.repos.iter_mut().find(|r| r.path == fresh.path) {
                 // [remotes] carry over fields from the old row
-                Some(r) if loose_ends::keeps_remote_health(r, &fresh) => {
-                    *r = Repo { remote_health: std::mem::take(&mut r.remote_health), remotes_checked_at: r.remotes_checked_at, ..fresh };
-                }
+                Some(r) if r.remotes_checked_at.is_some() => *r = loose_ends::carry_remote_health(r, fresh),
 
                 Some(r) => *r = fresh,
                 None => self.repos.push(fresh),
@@ -884,7 +882,8 @@ impl App {
         if yes {
             self.archiving = None;
             let dir = PathBuf::from(&self.archive_dir);
-            self.job("Archiving…", move || Msg::Archived(repo.clone(), archive(&repo, &dir)));
+            let last_check = r.remote_health.clone();
+            self.job("Archiving…", move || Msg::Archived(repo.clone(), archive(&repo, &dir, &last_check)));
         } else if no || modal.should_close() {
             self.archiving = None;
         }

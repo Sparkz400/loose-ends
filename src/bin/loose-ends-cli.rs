@@ -10,18 +10,17 @@ const USAGE: &str = "loose-ends-cli: unfinished git work and reclaimable build j
   --duplicates   only repos cloned from the same remote as another repo, with where
   --local        list ignored files that are not build output (.env, local databases):
                  git doesn't back them up, so they exist only on this disk
-  --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
-                 Slow and needs the network. The .NET check evaluates project files, which
-                 can run build logic from the repo: only use it on folders of repos you trust.
   --check-remotes
                  ask every remote whether it still exists (git ls-remote), so a repo whose
                  remote was deleted or moved stops looking pushed. Needs the network.
+  --outdated     also check Cargo, npm and .NET projects in each repo and its subfolders.
+                 Slow and needs the network. The .NET check evaluates project files, which
+                 can run build logic from the repo: only use it on folders of repos you trust.
 
 The window version is `loose-ends`. This tool only reads; cleaning, pushing and archiving happen in the window.";
 
 fn main() {
     let (mut unfinished, mut stale, mut deps, mut dupes, mut local, mut roots) = (false, None::<i64>, false, false, false, Vec::new());
-    let mut check_remotes = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -38,7 +37,7 @@ fn main() {
             // [stash] flags
 
             // [remotes] flags
-            "--check-remotes" => check_remotes = true,
+            "--check-remotes" => {} // read after the scan
 
             "--stale" => match args.next().and_then(|d| d.parse().ok()) {
                 Some(d) => stale = Some(d),
@@ -60,10 +59,10 @@ fn main() {
     let mut repos = scan(&roots);
     // [speed] after scan
 
+    // Before filtering, so --unfinished includes repos whose remote is gone.
+    if std::env::args().any(|a| a == "--check-remotes") { loose_ends::check_all_remotes(&mut repos) }
     // [backup] after scan
 
-    // Before filtering, so --unfinished includes repos whose remote is gone.
-    if check_remotes { loose_ends::check_all_remotes(&mut repos) }
     repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(d)) && (!dupes || !r.clones.is_empty()));
     repos.sort_by(|a, b| group_key(a).cmp(&group_key(b)));
     println!("{:<30} {:<20} {:<40} {:>10} {:>11}", "REPO", "BRANCH", "STATE", "JUNK", "LAST COMMIT");
