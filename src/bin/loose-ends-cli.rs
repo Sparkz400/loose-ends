@@ -20,7 +20,6 @@ The window version is `loose-ends`. This tool only reads (--backup only writes i
 
 fn main() {
     let (mut unfinished, mut stale, mut deps, mut dupes, mut local, mut roots) = (false, None::<i64>, false, false, false, Vec::new());
-    let mut backup: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -31,10 +30,8 @@ fn main() {
             // [speed] flags
 
             // [backup] flags
-            "--backup" => match args.next() {
-                Some(d) => backup = Some(PathBuf::from(d)),
-                None => exit_usage("--backup needs a folder"),
-            },
+            // The folder is read again under "[backup] after scan".
+            "--backup" => if args.next().is_none() { exit_usage("--backup needs a folder") },
 
             // [settings] flags
 
@@ -63,9 +60,9 @@ fn main() {
     // [speed] after scan
 
     // [backup] after scan
-    if let Some(dir) = &backup {
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--backup").nth(1) {
         let paths: Vec<PathBuf> = repos.iter().map(|r| r.path.clone()).collect();
-        match loose_ends::backup_local_files(&paths, dir) {
+        match loose_ends::backup_local_files(&paths, dir.as_ref()) {
             Ok(b) => { println!("{}\n{}", b.summary(), loose_ends::BACKUP_WARNING); return; }
             Err(e) => { eprintln!("backup failed: {e}"); std::process::exit(1); }
         }

@@ -92,9 +92,9 @@ Only check repos you trust. In the window it runs one repo at a time, when you c
 
 **Back up local files…** (toolbar, or a row's **More** menu) and `loose-ends-cli --backup DIR` pack the **Only here** files of the chosen repos into `DIR/loose-ends-backup-YYYY-MM-DD-HHMM.tar.gz`. The default folder is `~/loose-ends-backups`, and the time in the name is UTC.
 - Inside the archive, each repo is a folder with its folder name. Repos that share a name get their parent folders too, such as `work/app/` and `old/app/`.
-- Each repo is read fresh. Build output inside an included folder (`local/tool/node_modules`) is left out. The archive is read back, and it is deleted if an entry is missing.
+- Each repo is read fresh. Build output inside an included folder (`local/tool/node_modules`, also inside a worktree or clone there) is left out. The archive is read back, and it is deleted if an entry is missing or one nobody expected is in it.
 - An existing backup is never overwritten. The backup folder must not be inside a git repo, where the archive could be committed.
-- Names tar would misread (leading `-` or `@`, wildcard characters, and on Windows non-ASCII) are left out and reported, not dropped silently.
+- These are left out and reported, not dropped silently: names tar would misread (leading `-` or `@`, wildcard characters, and on Windows non-ASCII), links (symlinks and junctions, which Windows' `tar` would follow out of the repo), and repos that cannot be told apart in the archive (the same folders on two drives).
 - **The archive holds secrets** such as `.env` files and keys, unencrypted. Keep it on an encrypted or offline drive. On Linux it is readable only by you (`0600`).
 
 A weekly backup can run on Mondays at 10:05 and covers every repo below the scanned folders. On Windows, a Task Scheduler task `loose-ends-backup` runs `loose-ends --backup DIR FOLDERS…`, which opens no window. On Linux the dialog shows a crontab line. Problems of the weekly run go to `last-backup-error.txt` in the backup folder.
@@ -105,7 +105,8 @@ A weekly backup can run on Mondays at 10:05 and covers every repo below the scan
 - **Dependency checks:** projects deeper than 4 folder levels are not found. npm workspaces may be reported once per package. The .NET check runs a restore, which writes to `obj/`.
 - **Archive:** a repo folder too big for the Recycle Bin is not moved. The archive stays, and the message says to Clean the repo first.
 - **Linux reminder:** the reminder is a crontab line you add yourself. Cron needs `DISPLAY` to open a window.
-- **Backup on Windows:** Windows' own `tar` fails on some file names outside the system code page, and the backup then stops with an error. Build output more than 3 folders deep inside an ignored folder is backed up too.
+- **Backup on Windows:** Windows' own `tar` reads paths in the system code page. Repos whose folder path has non-ASCII letters are skipped. So is an included file or folder holding a name with letters that code page has no stand-in for, such as `会议.md`. Both are reported.
+- **Backup of nested repos:** inside a worktree or clone in an ignored folder, only `target`, `node_modules`, `__pycache__` and `.venv` count as build output.
 - **No macOS support.**
 
 ## Contributing
