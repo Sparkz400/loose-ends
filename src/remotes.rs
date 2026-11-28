@@ -63,16 +63,28 @@ pub fn classify(stderr: &str) -> RemoteHealth {
     }
 }
 
+/// A git setting: key and value.
+type Setting = (String, Option<String>);
+
 /// The user's own git settings as they apply to the repo at `path`: system, global, what those include (an
 /// `includeIf "gitdir:…"` section that matches this repo too) and `git -c` from the environment, in git's order.
-/// Nothing from the repo's own config. A key written without `=` has no value.
-fn own_settings(path: &Path) -> Result<Vec<(String, Option<String>)>, String> {
+/// Nothing from the repo's own config. A key written without `=` has no value. Also says whether the repo's own config
+/// picks an account or a way in (credential.*, http.*, core.sshCommand, a proxy): a check without it may find a private
+/// repo "not found".
+fn own_settings(path: &Path) -> Result<(Vec<Setting>, bool), String> {
     // "<scope>\0<key>\n<value>\0" records: with -z a value's own newlines can't pose as another setting.
     let list = crate::git(path, &["config", "-z", "--show-scope", "--list"])?;
     let fields: Vec<&str> = list.split('\0').collect();
-    // Include lines are left out: what they include is listed already.
-    Ok(fields.as_chunks::<2>().0.iter().filter(|[scope, kv]| !matches!(*scope, "local" | "worktree") && !kv.starts_with("include"))
-        .map(|[_, kv]| kv.split_once('\n').map_or((kv.to_string(), None), |(k, v)| (k.to_string(), Some(v.to_string())))).collect())
+    let records: Vec<(&str, &str, Option<&str>)> = fields.as_chunks::<2>().0.iter()
+        .map(|[scope, kv]| kv.split_once('\n').map_or((*scope, *kv, None), |(k, v)| (*scope, k, Some(v)))).collect();
+    let repo = |scope: &str| matches!(scope, "local" | "worktree");
+    let login = records.iter().any(|(scope, k, _)| repo(scope) && (k.starts_with("credential.") || k.starts_with("http.")
+        || *k == "core.sshcommand" || (k.starts_with("remote.") && k.ends_with(".proxy"))));
+    // Include lines are left out: what they include is listed already. insteadOf is too: get-url has applied it, and git
+    // rewrites a URL only once.
+    let own = records.iter().filter(|(scope, k, _)| !repo(scope) && !k.starts_with("include") && !(k.starts_with("url.") && k.ends_with("insteadof")))
+        .map(|(_, k, v)| (k.to_string(), v.map(str::to_string))).collect();
+    Ok((own, login))
 }
 
 /// A remote URL as git would use it from inside `repo`: a relative local path is relative to the repo.
@@ -83,7 +95,19 @@ fn from_repo(url: &str, repo: &Path) -> String {
         None => true,
         Some(c) => slash.is_some_and(|s| s < c) || (cfg!(windows) && c == 1 && url.as_bytes()[0].is_ascii_alphabetic()),
     };
-    if local && Path::new(url).is_relative() { repo.join(url).display().to_string() } else { url.to_string() }
+    // `~/x` git expands itself. The scan root may be relative (the CLI's `.`), and git runs elsewhere.
+    if local && Path::new(url).is_relative() && !url.starts_with('~') {
+        std::path::absolute(repo).unwrap_or_else(|_| repo.to_path_buf()).join(url).display().to_string()
+    } else {
+        url.to_string()
+    }
+}
+
+/// A path on another computer (`\\host\share`, `//host/x`, `file://host/x`). Opening one makes Windows log in to that
+/// host with the user's account, so a URL from a repo's config is never opened just to check it.
+fn network_share(url: &str) -> bool {
+    let u = url.replace('\\', "/");
+    cfg!(windows) && (u.starts_with("//") || u.strip_prefix("file://").is_some_and(|r| !r.is_empty() && !r.starts_with('/')))
 }
 
 /// `git ls-remote --heads` against every remote of the repo, never asking for a password.
@@ -92,7 +116,7 @@ fn from_repo(url: &str, repo: &Path) -> String {
 /// named there runs, and no setting there can send the user's credentials elsewhere.
 pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String> {
     let names = crate::git(path, &["remote"])?;
-    let mut own = own_settings(path)?;
+    let (mut own, repo_login) = own_settings(path)?;
     // A user's own ssh setup (plink, a wrapper) wins; otherwise ssh must fail instead of asking.
     let env = |v: &str| std::env::var_os(v).is_some();
     if !(env("GIT_SSH_COMMAND") || env("GIT_SSH") || own.iter().any(|(k, _)| k == "core.sshcommand")) {
@@ -103,9 +127,12 @@ pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String>
     // A path below a file: nobody can ever create it, unlike a name in a shared /tmp. As the git dir it means no repo
     // is looked for (/tmp may hold someone's .git); as the global config it reads as empty.
     let nowhere = std::env::current_exe().map_err(|e| e.to_string())?.join("no-such-path");
-    Ok(names.lines().filter(|n| !n.is_empty()).map(|name| {
+    // A remote with only a push URL has nothing to fetch from (get-url would answer with its name).
+    Ok(names.lines().filter(|n| !n.is_empty() && crate::git(path, &["config", "--get-all", &format!("remote.{n}.url")]).is_ok()).map(|name| {
         let health = match crate::git(path, &["remote", "get-url", "--", name]) {
             Err(e) => RemoteHealth::Unreachable(e),
+            Ok(url) if network_share(url.trim()) => RemoteHealth::Unreachable(format!(
+                "{} is on a network share; not checked, as opening it logs in to that computer with your account", url.trim())),
             Ok(url) => {
                 let url = from_repo(url.trim(), path);
                 let mut cmd = quiet("git");
@@ -125,6 +152,8 @@ pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String>
                     Ok((true, _, _)) => RemoteHealth::Ok,
                     Ok((false, _, err)) => match classify(&err) {
                         RemoteHealth::NotFound(m) if root_missing(&url) => RemoteHealth::Unreachable(m),
+                        // Without the repo's own account settings a private repo looks deleted.
+                        RemoteHealth::NotFound(m) if repo_login => RemoteHealth::AuthFailed(format!("checked without this repo's own login settings: {m}")),
                         h => h,
                     },
                     Err(e) => RemoteHealth::Unreachable(e),
@@ -139,7 +168,9 @@ pub fn check_remotes(path: &Path) -> Result<Vec<(String, RemoteHealth)>, String>
 /// reports "does not appear to be a git repository" as for a deleted one. Linux keeps a mount point as an empty
 /// folder, so a missing mount looks like a deleted repo there.
 fn root_missing(url: &str) -> bool {
-    let root: std::path::PathBuf = Path::new(url.strip_prefix("file://").unwrap_or(url)).components()
+    // file:///X:/… names drive X: on Windows.
+    let path = url.strip_prefix("file:///").filter(|r| r.as_bytes().get(1) == Some(&b':')).or_else(|| url.strip_prefix("file://")).unwrap_or(url);
+    let root: std::path::PathBuf = Path::new(path).components()
         .take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).collect();
     root.components().any(|c| matches!(c, Component::Prefix(_))) && !root.exists()
 }
@@ -299,8 +330,33 @@ mod tests {
         let free = ('D'..='Z').rev().find(|c| !Path::new(&format!("{c}:\\")).exists()).unwrap();
         sh(&std::env::temp_dir(), &["init", "-q", d.to_str().unwrap()]);
         sh(&d, &["remote", "add", "usb", &format!("{free}:/backup/repo.git")]);
+        sh(&d, &["remote", "add", "url", &format!("file:///{free}:/backup/repo.git")]);
         let h = check_remotes(&d).unwrap();
-        assert!(matches!(h[..], [(_, RemoteHealth::Unreachable(_))]), "{h:?}");
+        assert!(matches!(h[..], [(_, RemoteHealth::Unreachable(_)), (_, RemoteHealth::Unreachable(_))]), "{h:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A relative scan root (the CLI's `.`), `~/` URLs, push-only remotes, network shares and per-repo logins.
+    #[test]
+    fn urls_are_read_as_git_reads_them() {
+        let abs = std::path::absolute("x").unwrap();
+        assert_eq!(from_repo("../ok.git", Path::new("x")), abs.join("../ok.git").display().to_string());
+        assert_eq!(from_repo("~/ok.git", Path::new("x")), "~/ok.git");
+        assert_eq!(from_repo("git@host:x.git", Path::new("x")), "git@host:x.git");
+        assert_eq!(network_share(r"\\host\share\x.git") && network_share("//host/x") && network_share("file://host/x"), cfg!(windows));
+        assert!(!network_share("file:///C:/x") && !network_share(r"C:\x") && !network_share("https://host/x"));
+
+        let d = std::env::temp_dir().join(format!("loose-ends-remotes-urls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        sh(&std::env::temp_dir(), &["init", "-q", d.to_str().unwrap()]);
+        sh(&d, &["config", "remote.p.pushurl", "../ok.git"]);
+        sh(&d, &["remote", "add", "gone", "../no-such.git"]);
+        let h = check_remotes(&d).unwrap();
+        assert!(matches!(&h[..], [(n, RemoteHealth::NotFound(_))] if n == "gone"), "push-only remote left out: {h:?}");
+        // An account chosen in the repo's own config, which the check leaves out: "not found" may just mean "not yours".
+        sh(&d, &["config", "credential.username", "work-account"]);
+        let h = check_remotes(&d).unwrap();
+        assert!(matches!(&h[..], [(_, RemoteHealth::AuthFailed(m))] if m.contains("own login settings")), "{h:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

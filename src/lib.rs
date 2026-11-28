@@ -375,8 +375,9 @@ fn size_below(p: &Path, depth: u32) -> u64 {
         let (mut total, mut todo) = (0, vec![p.to_path_buf()]);
         while let Some(dir) = todo.pop() {
             for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
-                // As symlink_metadata: a link or junction is neither followed nor counted.
-                let Ok(m) = e.metadata() else { continue };
+                // symlink_metadata, not the listing's copy, which NTFS updates late: a link or junction is neither
+                // followed nor counted.
+                let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
                 if m.is_dir() { todo.push(e.path()) } else if !m.file_type().is_symlink() { total += m.len() }
             }
         }

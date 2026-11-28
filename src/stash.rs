@@ -16,10 +16,10 @@ const DIFF: &[&str] = &["--no-color", "--no-ext-diff", "--no-textconv"];
 /// What cmd, PowerShell and sh all take literally inside double quotes. Anything else may end the string (`"`, and
 /// in PowerShell also `“ ” „`) or expand in it (`$`, backtick, cmd's `%`, `!`); a backslash is a path separator on
 /// Windows only, and before a closing quote it would escape it.
-/// Each of these was run in cmd, PowerShell 7 and 5.1, and bash; U+0300 to U+036F are the accents of names
-/// written decomposed (macOS).
+/// ASCII only: Windows PowerShell 5.1 reads a script saved without a BOM in the ANSI code page, where the bytes of
+/// other letters can turn into quotes. No `&` or `;`: where git is a .bat shim, cmd sees the text without quotes.
 fn literal(c: char) -> bool {
-    c.is_alphanumeric() || " ._-/:+,@=~#()[]{}'&;\u{2019}".contains(c) || ('\u{300}'..='\u{36F}').contains(&c)
+    c.is_ascii_alphanumeric() || " ._-/:+,@=~#()[]{}'".contains(c)
 }
 
 /// A value for a comment line of the header: a line break in it could start a line that looks like a command.
@@ -232,9 +232,8 @@ pub fn drop_stash(path: &Path, index: usize, hash: &str, dir: &Path) -> Result<P
     // Removed again when the stash is not dropped: only what this call made, never an earlier backup.
     let mut written = vec![&out];
     // The message can hold someone else's commit subject; shells expand these inside double quotes.
-    let mut quoted: String = s.message.chars().map(|c| if literal(c) { c } else { '\'' }).collect();
-    // Git Bash turns a leading `/` into a Windows path; PowerShell 5.1 drops an empty argument.
-    if quoted.starts_with('/') { quoted.replace_range(..1, "'") }
+    // No `/`: Git Bash turns `/x`, `a=/x` and `-I/x` into Windows paths. PowerShell 5.1 drops an empty argument.
+    let mut quoted: String = s.message.chars().map(|c| if literal(c) && c != '/' { c } else { '\'' }).collect();
     if quoted.trim().is_empty() { quoted = "(no message)".into() }
     // Double quotes work in cmd, PowerShell and sh, but PowerShell and sh still expand $ and ` in them (sh also \ before those).
     let paste = |p: &Path, what: &str| Some(p.display().to_string())
@@ -504,6 +503,8 @@ mod tests {
     fn header_values_start_no_line_and_odd_messages_still_restore() {
         // A line break in a message (a hand-made reflog) could start a line that reads like a command.
         assert_eq!(shown("a\r#   git x\nb\u{2028}c"), "a?#   git x?b?c");
+        // Non-ASCII can turn into quotes in PowerShell 5.1's ANSI reading; & and ; end the command behind a .bat shim.
+        assert!(literal('a') && !literal('\u{fc}') && !literal('\u{201D}') && !literal('&') && !literal(';') && !literal('%'));
         for (i, msg) in ["/usr/x", ""].into_iter().enumerate() {
             let d = fixture(&format!("odd{i}")).join("r");
             repo(&d);

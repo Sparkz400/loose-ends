@@ -132,9 +132,9 @@ fn walk(path: &Path, name: String, skip: &[String], e: &mut Entry) {
         (e.files, e.bytes) = (e.files + 1, e.bytes + m.len());
         return;
     }
-    // Each level costs stack (a debug build overflowed near 256), and an unpacked archive can nest thousands deep:
-    // such a folder is left out whole, as one exclude.
-    if name.matches('/').count() >= 128 { return e.left_out.push((name, "more than 128 folders deep")) }
+    // Each level costs stack (a debug build overflowed a 1 MB stack before 128), and an unpacked archive can nest
+    // thousands deep: such a folder is left out whole, as one exclude.
+    if name.matches('/').count() >= 64 { return e.left_out.push((name, "more than 64 folders deep")) }
     let Ok(rd) = fs::read_dir(path) else { return unreadable(e, name) };
     for d in rd.flatten() {
         let file = d.file_name();
