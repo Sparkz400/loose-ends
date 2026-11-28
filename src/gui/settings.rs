@@ -25,8 +25,9 @@ impl crate::App {
             .clicked() {
             self.settings = Some((config(), vec![]));
         }
+        // Short, since toolbar labels don't wrap and a long one would push the status off-screen.
         if let Some(e) = &self.config_error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            ui.colored_label(ui.visuals().error_fg_color, "Settings file problem").on_hover_text(e);
         }
     }
 
