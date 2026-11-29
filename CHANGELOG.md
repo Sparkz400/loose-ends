@@ -4,6 +4,22 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-28
+
+### Added
+- **Back up local files**: packs the **Only here** files of chosen repos (`.env`, local databases, notes) into one dated `.tar.gz`, without build output, and reads it back to check it. Optional weekly run (Task Scheduler on Windows, a crontab line on Linux). CLI: `--backup DIR`.
+- **Settings**: folders to ignore, your own build-folder names, and a stale threshold per folder, stored in `config.ron`. CLI: `--no-config`.
+- **Search, sorting and selection**: a search box (Ctrl+F), sorting by clicking a column header (click again to reverse), and checkboxes for running Clean, Fetch or Check dependencies on several repos at once.
+- **Stash viewer**: list a repo's stashes, preview each one as a patch, apply one, or drop one after a patch backup is saved. CLI: `--stashes`.
+- **Remote health**: **Check remotes** asks every remote whether it still exists (`git ls-remote`). A repo whose remote was deleted counts as unfinished and can't be archived. CLI: `--check-remotes`.
+- **Disk overview**: which repos hold the build output, and how the total and the Only here size changed over time.
+- An app icon for the window and the Windows executables.
+
+### Changed
+- Rescans are much faster: a repo whose files and git state haven't changed since the last scan keeps its row instead of running `git status` again. On 12 real repos a rescan went from about 33 s to about 3 s.
+- History, remotes and unpushed commits are read in-process with gitoxide instead of three `git` processes per repo.
+- A folder with a build-output name that holds a repo up to two levels down (a clone inside `build/`, an editable package in `.venv/src/`) is never treated as build output, so Clean leaves it alone and Archive and Backup keep it.
+
 ## [0.4.1] - 2026-11-28
 
 ### Fixed
@@ -54,7 +70,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Added
 - First version: per-repo git state and reclaimable build output, clean to the trash.
 
-[Unreleased]: https://github.com/Sparkz400/loose-ends/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/Sparkz400/loose-ends/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.5.0
 [0.4.1]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Sparkz400/loose-ends/commit/93c85b5
