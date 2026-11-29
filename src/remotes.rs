@@ -107,7 +107,16 @@ fn from_repo(url: &str, repo: &Path) -> String {
 /// host with the user's account, so a URL from a repo's config is never opened just to check it.
 fn network_share(url: &str) -> bool {
     let u = url.replace('\\', "/");
-    cfg!(windows) && (u.starts_with("//") || u.strip_prefix("file://").is_some_and(|r| !r.is_empty() && !r.starts_with('/')))
+    // file://host/x names a host; file:///x and file://localhost/x name this computer, and what follows may be //host/x.
+    let path = match u.strip_prefix("file://") {
+        Some(rest) => match rest.split_once('/') {
+            Some((host, p)) if host.is_empty() || host.eq_ignore_ascii_case("localhost") => format!("/{p}"),
+            _ => return cfg!(windows) && !rest.is_empty(),
+        },
+        None => u,
+    };
+    // `//host/x`, also `\\?\UNC\host\x`.
+    cfg!(windows) && path.starts_with("//")
 }
 
 /// `git ls-remote --heads` against every remote of the repo, never asking for a password.
@@ -257,6 +266,7 @@ mod tests {
             for ran in MARKERS { assert!(!d.join(ran).exists(), "{ran}: {h:?}"); }
             let get = |n: &str| &h.iter().find(|r| r.0 == n).unwrap().1;
             assert_eq!((get("l"), get("r")), (&RemoteHealth::Ok, &RemoteHealth::Ok), "local remotes, also a relative one");
+            assert_ne!(get("i"), &RemoteHealth::Ok, "insteadOf applied twice: {h:?}");
             assert!(d.join("user-ran").exists(), "the user's own helper, from an includeIf section, still runs: {h:?}");
             return;
         }
@@ -283,7 +293,8 @@ mod tests {
         #[cfg(unix)]
         std::fs::set_permissions(&proxy, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         // Each makes its folder if git runs it; `#` ends the arguments git appends.
-        let run = |name: &str| format!("git init -q '{}' #", at(name));
+        // Through a shell, so plain mkdir: a `git init` there would also follow the GIT_DIR the check sets.
+        let run = |name: &str| format!("mkdir '{}' #", at(name));
         let spaced = format!("credential.http://a b@{http}.helper");
         let settings = [
             ("protocol.ext.allow", "always".to_string()), ("remote.e.url", format!("ext::git init -q {}", at("ran-ext"))),
@@ -305,8 +316,12 @@ mod tests {
         let (global, work) = (d.join("global.gitconfig"), d.join("work.gitconfig"));
         std::fs::write(&work, format!("[credential]\n\thelper = \"!{}\"\n", run("user-ran"))).unwrap();
         // The user allows ext:: for their own use; a URL from the repo still must not get it.
-        std::fs::write(&global, format!("[includeIf \"gitdir/i:{}/\"]\n\tpath = {}\n[protocol \"ext\"]\n\tallow = always\n",
-            at("repo"), work.to_string_lossy().replace('\\', "/"))).unwrap();
+        // By the folder's own name: a temp path may be spelled short (RUNNER~1) in one place and long in another.
+        // Two insteadOf rules in a chain: git rewrites once, so remote i goes to second.invalid, never on to ok.git.
+        std::fs::write(&global, format!("[includeIf \"gitdir/i:**/{}/repo/\"]\n\tpath = {}\n[protocol \"ext\"]\n\tallow = always\n\
+            [url \"https://second.invalid/\"]\n\tinsteadOf = first:\n[url \"{}\"]\n\tinsteadOf = https://second.invalid/\n",
+            d.file_name().unwrap().to_string_lossy(), work.to_string_lossy().replace('\\', "/"), ok.to_string_lossy().replace('\\', "/"))).unwrap();
+        sh(&repo, &["config", "remote.i.url", "first:"]);
         // Again with GIT_SSH set (plink users), which git ranks below a core.sshCommand.
         for ssh in [None, Some("ssh")] {
             let _ = std::fs::remove_dir_all(d.join("user-ran"));
@@ -343,8 +358,12 @@ mod tests {
         assert_eq!(from_repo("../ok.git", Path::new("x")), abs.join("../ok.git").display().to_string());
         assert_eq!(from_repo("~/ok.git", Path::new("x")), "~/ok.git");
         assert_eq!(from_repo("git@host:x.git", Path::new("x")), "git@host:x.git");
-        assert_eq!(network_share(r"\\host\share\x.git") && network_share("//host/x") && network_share("file://host/x"), cfg!(windows));
-        assert!(!network_share("file:///C:/x") && !network_share(r"C:\x") && !network_share("https://host/x"));
+        for share in [r"\\host\share\x.git", "//host/x", "file://host/x", "file:////host/x", "file://localhost//host/x", r"\\?\UNC\host\x"] {
+            assert_eq!(network_share(share), cfg!(windows), "{share}");
+        }
+        for local in ["file:///C:/x", "file://localhost/C:/x", r"C:\x", "../x.git", "https://host/x", "git@host:x"] {
+            assert!(!network_share(local), "{local}");
+        }
 
         let d = std::env::temp_dir().join(format!("loose-ends-remotes-urls-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
