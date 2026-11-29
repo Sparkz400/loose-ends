@@ -6,6 +6,28 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod config;
+pub use config::{Config, config, set_config};
+
+// ---- feature modules: each feature declares its own module under its marker ----
+// [speed] modules
+mod speed;
+
+// [backup] modules
+mod backup;
+pub use backup::{BACKUP_TASK, BACKUP_WARNING, Backup, backup_cron_line, backup_local_files, scheduled_backup, windows_backup_args};
+
+// [stash] modules
+mod stash;
+pub use stash::{Stash, apply_stash, drop_stash, main_worktree, stash_patch, stashes};
+
+// [remotes] modules
+mod remotes;
+pub use remotes::{RemoteHealth, carry_remote_health, check_all_remotes};
+
+// [settings] modules
+
+
 /// Folder names that count as rebuildable build output. A folder is only offered for
 /// cleaning when git also reports it as a whole ignored directory, so a tracked `bin/` is safe.
 pub const JUNK: &[&str] = &[
@@ -54,6 +76,23 @@ pub struct Repo {
     /// git does not back them up, so they exist only on this disk.
     pub local_files: Vec<Junk>,
     pub error: Option<String>,
+    // [speed] fields
+    /// Hash of what `status` depends on, taken right before it ran (0: unknown). See `fingerprint_with`.
+    pub fingerprint: u64,
+    /// The last scan kept this row because its fingerprint was unchanged. Not saved.
+    #[serde(skip)]
+    pub reused: bool,
+
+    // [stash] fields
+
+    // [remotes] fields
+    /// Result of the last remote check, per remote name. Empty until the user asks (it needs the network).
+    pub remote_health: Vec<(String, RemoteHealth)>,
+    /// When that check ran, in seconds since 1970.
+    pub remotes_checked_at: Option<i64>,
+    /// The remotes' names, as `git remote` lists them, so a rescan drops the health of a removed one.
+    pub remote_names: Vec<String>,
+
 }
 
 impl Repo {
@@ -67,6 +106,7 @@ impl Repo {
     /// Work that exists only on this machine.
     pub fn local_only(&self) -> bool {
         self.stashes > 0 || (self.unpushed > 0 && self.remotes > 0) || (self.remotes == 0 && self.last_commit.is_some() && self.main_repo.is_none())
+            || self.remote_gone()
     }
     pub fn unfinished(&self) -> bool {
         self.dirty() || self.local_only()
@@ -97,6 +137,9 @@ impl Repo {
         if self.upstream.is_none() && self.last_commit.is_some() && self.remotes > 0 && self.branch != "(detached)" { s.push("no upstream".into()); }
         if self.stashes > 0 { s.push(format!("{} stash", self.stashes)); }
         if !self.clones.is_empty() { s.push(format!("{} other clone(s)", self.clones.len())); }
+        // [remotes] state text
+        s.extend(self.remote_health.iter().filter_map(|(n, h)| h.problem().map(|(what, _)| format!("remote '{n}' {what}"))));
+
         if s.is_empty() { "clean".into() } else { s.join(", ") }
     }
     pub fn idle_text(&self) -> String {
@@ -124,16 +167,27 @@ fn now() -> i64 {
 
 /// Find every git repo (and linked worktree) below the roots.
 pub fn find_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
+    find_repos_with(roots, &config())
+}
+
+/// [`find_repos`] with the given settings instead of the process-wide ones.
+pub fn find_repos_with(roots: &[PathBuf], cfg: &Config) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for r in roots {
-        walk(r, &mut out);
+        walk(r, 0, cfg, &mut out);
     }
     out.sort();
     out.dedup();
     out
 }
 
-fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Folder levels below a scan root that are searched for repos; each level costs stack.
+const SEARCH_DEPTH: u32 = 64;
+
+fn walk(dir: &Path, depth: u32, cfg: &Config, out: &mut Vec<PathBuf>) {
+    if cfg.ignores(dir) || depth > SEARCH_DEPTH {
+        return;
+    }
     // `.git` is a folder in normal repos and a file in worktrees and submodules.
     if dir.join(".git").exists() {
         out.push(dir.to_path_buf());
@@ -148,10 +202,11 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         }
         let name = e.file_name();
         let name = name.to_string_lossy();
+        // Only built-in names prune the search: a name the user added (`app`, `out`) may be a repo or hold some.
         if name.starts_with('.') || SKIP.contains(&name.as_ref()) || JUNK.contains(&name.as_ref()) {
             continue;
         }
-        walk(&e.path(), out);
+        walk(&e.path(), depth + 1, cfg, out);
     }
 }
 
@@ -234,6 +289,11 @@ pub struct Status {
 }
 
 pub fn parse_status(out: &str) -> Status {
+    parse_status_with(out, &config())
+}
+
+/// [`parse_status`] with the given settings instead of the process-wide ones.
+pub fn parse_status_with(out: &str, cfg: &Config) -> Status {
     let mut s = Status::default();
     let r = &mut s.repo;
     let mut tokens = out.split('\0');
@@ -252,7 +312,7 @@ pub fn parse_status(out: &str) -> Status {
             // Only whole ignored directories (trailing '/') can be junk; single ignored files never are.
             if let Some(dir) = p.strip_suffix('/') {
                 let last = dir.rsplit('/').next().unwrap_or(dir);
-                if JUNK.contains(&last) { s.junk.push(dir.to_string()) } else { s.ignored_dirs.push(dir.to_string()) }
+                if cfg.is_junk_name(last) { s.junk.push(dir.to_string()) } else { s.ignored_dirs.push(dir.to_string()) }
             } else {
                 s.ignored_files.push(p.to_string());
             }
@@ -280,7 +340,7 @@ fn nested_junk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
             continue;
         }
         let p = e.path();
-        if NESTED_JUNK.contains(&e.file_name().to_string_lossy().as_ref()) && !p.join(".git").exists() {
+        if NESTED_JUNK.contains(&e.file_name().to_string_lossy().as_ref()) && !holds_repo(&p) {
             out.push(p);
         } else {
             nested_junk(&p, depth - 1, out);
@@ -288,13 +348,42 @@ fn nested_junk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// `dir` is a repo or worktree, or holds one up to two folders down (`.venv/src/<pkg>`, `node_modules/@scope/<pkg>`).
+// shortcut: two levels only, since the scan runs this on every build folder; go deeper if clones turn up further in.
+pub(crate) fn holds_repo(dir: &Path) -> bool {
+    fn within(dir: &Path, depth: u32) -> bool {
+        // Linked children (npm link) are skipped: trashing the folder removes the link, not the repo behind it.
+        dir.join(".git").exists() || (depth > 0 && fs::read_dir(dir).is_ok_and(|es| es.flatten().par_bridge()
+            .any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && within(&e.path(), depth - 1))))
+    }
+    within(dir, 2)
+}
+
 /// Size on disk of a folder, without following symlinks or junctions (pnpm node_modules use them).
 pub fn dir_size(p: &Path) -> u64 {
+    size_below(p, 0)
+}
+
+/// In parallel near the top. Below 32 levels one folder after another from a list, not by recursion: each level
+/// of recursion costs stack, and an unpacked archive can nest thousands deep.
+fn size_below(p: &Path, depth: u32) -> u64 {
     let Ok(m) = fs::symlink_metadata(p) else { return 0 };
     if !m.is_dir() {
         return if m.file_type().is_symlink() { 0 } else { m.len() };
     }
-    fs::read_dir(p).map_or(0, |es| es.flatten().par_bridge().map(|e| dir_size(&e.path())).sum())
+    if depth >= 32 {
+        let (mut total, mut todo) = (0, vec![p.to_path_buf()]);
+        while let Some(dir) = todo.pop() {
+            for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                // symlink_metadata, not the listing's copy, which NTFS updates late: a link or junction is neither
+                // followed nor counted.
+                let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
+                if m.is_dir() { todo.push(e.path()) } else if !m.file_type().is_symlink() { total += m.len() }
+            }
+        }
+        return total;
+    }
+    fs::read_dir(p).map_or(0, |es| es.flatten().par_bridge().map(|e| size_below(&e.path(), depth + 1)).sum())
 }
 
 /// OS and IDE clutter that is not worth listing as "only on this disk".
@@ -319,8 +408,12 @@ fn local_files(repo: &Path, files: &[String], dirs: &[String], junk: &[Junk]) ->
 pub fn status(path: &Path) -> Repo {
     let mut r = match git(path, &["status", "--porcelain=v2", "--branch", "--show-stash", "--ignored", "-z"]) {
         Ok(out) => {
-            let s = parse_status(&out);
-            let mut dirs: Vec<PathBuf> = s.junk.iter().map(|rel| path.join(rel)).collect();
+            let mut s = parse_status(&out);
+            // A build-named folder that is or holds another repo (a clone in `deps/`) may hold the only copy
+            // of its commits: list it with the files only on this disk, never clean it or leave it out of an archive.
+            let (clones, junk): (Vec<String>, Vec<String>) = std::mem::take(&mut s.junk).into_iter().partition(|rel| holds_repo(&path.join(rel)));
+            s.ignored_dirs.extend(clones);
+            let mut dirs: Vec<PathBuf> = junk.iter().map(|rel| path.join(rel)).collect();
             for d in &s.ignored_dirs {
                 nested_junk(&path.join(d), 3, &mut dirs);
             }
@@ -333,16 +426,8 @@ pub fn status(path: &Path) -> Repo {
     };
     r.path = path.to_path_buf();
     r.main_repo = main_repo_of(path);
-    // Fails on a repo with no commits yet, which leaves last_commit empty.
-    r.last_commit = git(path, &["log", "-1", "--format=%ct"]).ok().and_then(|s| s.trim().parse().ok());
-    if let Ok(out) = git(path, &["remote", "-v"]) {
-        let (n, url) = parse_remotes(&out);
-        (r.remotes, r.origin) = (n, url.map(|u| normalize_url(&u)));
-    }
-    if r.remotes > 0 {
-        r.unpushed = git(path, &["rev-list", "--count", "--branches", "--not", "--remotes"])
-            .ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-    }
+    (r.last_commit, r.remote_names, r.origin, r.unpushed) = speed::history(path);
+    r.remotes = r.remote_names.len() as u32;
     r
 }
 
@@ -358,8 +443,16 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
 /// Like [`scan`], but hands over each repo as soon as it is read, so a slow repo doesn't hold
 /// back the others. Returns every repo path found. The caller runs [`link`] on its collection.
 pub fn scan_each(roots: &[PathBuf], on_repo: impl Fn(Repo) + Sync + Send) -> Vec<PathBuf> {
+    scan_each_cached(roots, &[], on_repo)
+}
+
+/// [`scan_each`] that may reuse rows of `previous` (the last scan's results) for repos that
+/// did not change. Rows from here are for display only: every action re-checks git first.
+pub fn scan_each_cached(roots: &[PathBuf], previous: &[Repo], on_repo: impl Fn(Repo) + Sync + Send) -> Vec<PathBuf> {
+    let _ = previous; // [speed] reuse unchanged rows
     let paths = find_repos(roots);
-    paths.par_iter().for_each(|p| on_repo(status(p)));
+    let cfg = config();
+    paths.par_iter().for_each(|p| on_repo(speed::status_cached(p, previous, &paths, &cfg)));
     paths
 }
 
@@ -369,8 +462,8 @@ pub fn link(repos: &mut [Repo]) {
     link_clones(repos);
 }
 
-/// `git remote -v` → (number of remotes, fetch URL of `origin` or else the first remote).
-pub fn parse_remotes(out: &str) -> (u32, Option<String>) {
+/// `git remote -v` → (remote names, fetch URL of `origin` or else the first remote).
+pub fn parse_remotes(out: &str) -> (Vec<String>, Option<String>) {
     let mut names: Vec<(&str, &str)> = Vec::new();
     for l in out.lines() {
         let mut f = l.split_whitespace();
@@ -378,7 +471,7 @@ pub fn parse_remotes(out: &str) -> (u32, Option<String>) {
             && !names.iter().any(|x| x.0 == n) { names.push((n, u)) }
     }
     let url = names.iter().find(|x| x.0 == "origin").or(names.first()).map(|x| x.1.to_string());
-    (names.len() as u32, url)
+    (names.iter().map(|x| x.0.to_string()).collect(), url)
 }
 
 /// The same remote spelled as https, ssh or scp-style (`git@host:owner/repo.git`) gives the same key.
@@ -634,6 +727,8 @@ pub fn archive_blocker(r: &Repo) -> Option<&'static str> {
     if r.dirty() { return Some("has changed or untracked files") }
     if r.stashes > 0 { return Some("has stashes") }
     if r.remotes == 0 { return Some("has no remote") }
+    // shortcut: remote health comes only from the user's last check (`archive` gets it from the row), so a repo never checked archives as before; run check_remotes when Archive is confirmed if that matters.
+    if r.remote_gone() { return Some("a remote no longer exists, so commits that look pushed may be gone") }
     if r.unpushed > 0 { return Some("has commits that are on no remote") }
     if r.last_commit.is_none() { return Some("has no commits") }
     None
@@ -881,7 +976,12 @@ pub fn apply_cleanup(path: &Path, branches: &[String], worktrees: &[PathBuf]) ->
 }
 
 /// [`archive_to`], then move the repo folder to the trash. The archive stays if the move fails.
-pub fn archive(path: &Path, dir: &Path) -> Result<PathBuf, String> {
+/// `last_check` is the window row's remote health: asking the remotes again would need the network,
+/// and the old answer can only add a refusal, never lift one.
+pub fn archive(path: &Path, dir: &Path, last_check: &[(String, RemoteHealth)]) -> Result<PathBuf, String> {
+    if let Some((n, _)) = last_check.iter().find(|h| matches!(h.1, RemoteHealth::NotFound(_))) {
+        return Err(format!("not archived: remote '{n}' no longer exists, so commits that look pushed may be gone"))
+    }
     let out = archive_to(path, dir)?;
     trash::delete(path).map_err(|e| format!("archived to {}, but the repo folder was not moved to the trash \
 (too big for the Recycle Bin, or in use; Clean it first or close programs using it): {e}", out.display()))?;
@@ -973,8 +1073,8 @@ mod tests {
         assert_eq!(normalize_url(r"C:\repos\x.git"), "c:/repos/x");
         assert_eq!(normalize_url("/srv/git/x.git/"), "/srv/git/x");
         let (n, url) = parse_remotes("backup\t/b.git (fetch)\nbackup\t/b.git (push)\norigin\tgit@h:o/r.git (fetch)\norigin\tgit@h:o/r.git (push)\n");
-        assert_eq!((n, url.as_deref()), (2, Some("git@h:o/r.git")));
-        assert_eq!(parse_remotes(""), (0, None));
+        assert_eq!((n, url.as_deref()), (vec!["backup".to_string(), "origin".into()], Some("git@h:o/r.git")));
+        assert_eq!(parse_remotes(""), (vec![], None));
         assert_eq!((civil(0), civil(20_000), civil(-1)), ((1970, 1, 1), (2024, 10, 4), (1969, 12, 31)));
         assert!(tar_safe("my repo") && tar_safe("my repo/web/node_modules"));
         for bad in ["-rf", "--to-command=x", "a*b", "a?", "[ab]", r"a\b"] { assert!(!tar_safe(bad), "{bad}"); }
@@ -1190,6 +1290,39 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// An unpacked archive can nest thousands of folders; sizes and the repo search must neither overflow nor miss.
+    #[test]
+    fn very_deep_folders_are_measured_and_searched() {
+        let d = std::env::temp_dir().join(format!("loose-ends-deep-size-{}", std::process::id()));
+        // Deep enough that recursion overflowed here; a Linux path stops at 4096 bytes.
+        let leaf = (0..if cfg!(windows) { 4000 } else { 1800 }).fold(d.clone(), |p, _| p.join("d"));
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("f"), "12345").unwrap();
+        fs::write(d.join("g"), "123").unwrap();
+        assert_eq!(dir_size(&d), 8);
+        assert!(find_repos_with(std::slice::from_ref(&d), &Config::default()).is_empty());
+        // Level by level: remove_dir_all may keep a handle open per level, past Linux's default limit of 1024.
+        fs::remove_file(leaf.join("f")).unwrap();
+        fs::remove_file(d.join("g")).unwrap();
+        for p in leaf.ancestors().take_while(|p| p.starts_with(&d)) { fs::remove_dir(p).unwrap(); }
+    }
+
+    /// A build-folder name on a folder that is, or holds, a clone: Clean would trash its commits and
+    /// Archive would leave them out before trashing the repo.
+    #[test]
+    fn ignored_clones_are_never_junk() {
+        // .venv/src/<name> is where `pip install -e git+URL` clones into a venv.
+        let d = fixture("clones", &["a.txt", "build/x.rs", "dist/dep/x.rs", "local/node_modules/dep/x.rs", ".venv/src/mylib/x.py"],
+            "build/\ndist/\nlocal/\n.venv/\n");
+        for repo in ["build", "dist/dep", "local/node_modules/dep", ".venv/src/mylib"] { sh(&d.join(repo), &["init", "-q"]) }
+        let r = status(&d);
+        assert!(r.junk.is_empty(), "{:?}", rel(&r));
+        let mut local: Vec<String> = r.local_files.iter().map(|j| j.path.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        local.sort();
+        assert_eq!(local, [".venv", "build", "dist", "local"]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn worktrees_and_push_against_a_local_remote() {
         let d = fixture("push", &["a.txt"], "");
@@ -1237,7 +1370,7 @@ mod tests {
         sh(&d, &["init", "-q", "--bare", remote.to_str().unwrap()]);
         sh(&d, &["remote", "add", "origin", remote.to_str().unwrap()]);
         sh(&d, &["push", "-q", "-u", "origin", "main"]);
-        let out = archive(&d, &out_dir).unwrap();
+        let out = archive(&d, &out_dir, &[]).unwrap();
         assert!(out.exists() && !d.exists());
         for p in [&remote, &out_dir] { let _ = fs::remove_dir_all(p); }
     }
