@@ -109,6 +109,8 @@ fn network_share(url: &str) -> bool {
     let u = url.replace('\\', "/");
     // file://host/x names a host; file:///x and file://localhost/x name this computer, and what follows may be //host/x.
     let path = match u.strip_prefix("file://") {
+        // git decodes %xx in a file URL, so %2F%2Fhost would become //host: any escape counts as a share.
+        Some(rest) if rest.contains('%') => return cfg!(windows),
         Some(rest) => match rest.split_once('/') {
             Some((host, p)) if host.is_empty() || host.eq_ignore_ascii_case("localhost") => format!("/{p}"),
             _ => return cfg!(windows) && !rest.is_empty(),
@@ -358,7 +360,7 @@ mod tests {
         assert_eq!(from_repo("../ok.git", Path::new("x")), abs.join("../ok.git").display().to_string());
         assert_eq!(from_repo("~/ok.git", Path::new("x")), "~/ok.git");
         assert_eq!(from_repo("git@host:x.git", Path::new("x")), "git@host:x.git");
-        for share in [r"\\host\share\x.git", "//host/x", "file://host/x", "file:////host/x", "file://localhost//host/x", r"\\?\UNC\host\x"] {
+        for share in [r"\\host\share\x.git", "//host/x", "file://host/x", "file:////host/x", "file://localhost//host/x", r"\\?\UNC\host\x", "file:///%2F%2Fhost/x", "file:///%5c%5chost/x"] {
             assert_eq!(network_share(share), cfg!(windows), "{share}");
         }
         for local in ["file:///C:/x", "file://localhost/C:/x", r"C:\x", "../x.git", "https://host/x", "git@host:x"] {
