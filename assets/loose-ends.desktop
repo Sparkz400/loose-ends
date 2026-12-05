@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=loose-ends
+Comment=Find unfinished git work and reclaimable build junk across all your repos
+Exec=loose-ends %F
+Icon=loose-ends
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=loose-ends

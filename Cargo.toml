@@ -1,6 +1,6 @@
 [package]
 name = "loose-ends"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Find unfinished git work and reclaimable build junk across all your repos"
 license = "MIT"
@@ -14,7 +14,7 @@ exclude = [".github/", "docs/", "assets/make_icon.py"]
 [dependencies]
 eframe = { version = "0.37", features = ["persistence"] }
 # Reads history, remotes and refs in-process; no network, index or status features.
-gix = { version = "0.90", default-features = false, features = ["sha1"] }
+gix = { version = "0.91", default-features = false, features = ["sha1"] }
 rayon = "1.12"
 ron = "0.12.3"
 serde = { version = "1", features = ["derive"] }

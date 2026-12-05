@@ -24,7 +24,6 @@ fn main() -> eframe::Result {
         if a == "--remind" {
             remind = args.next().and_then(|g| g.parse::<u64>().ok());
         }
-        // [backup] main args
         else if a == "--backup" {
             // `--backup DIR ROOTS...` is what the weekly backup task runs: back up, no window.
             let dir = PathBuf::from(args.next().unwrap_or_default());
@@ -34,8 +33,6 @@ fn main() -> eframe::Result {
             loose_ends::set_config(cfg);
             std::process::exit(i32::from(loose_ends::scheduled_backup(&dir, &roots, settings_error.as_deref()).is_err()));
         }
-
-        // [settings] main args
 
         else if !a.starts_with('-') {
             // Other options (e.g. an old `--list`) are ignored rather than scanned as a folder; the table is loose-ends-cli.
@@ -51,7 +48,6 @@ fn main() -> eframe::Result {
         remind = Some(total);
     }
     let viewport = egui::ViewportBuilder::default().with_inner_size([1250.0, 720.0]).with_app_id("loose-ends");
-    // [icon] window icon
     let viewport = match eframe::icon_data::from_png_bytes(ICON_PNG) {
         Ok(icon) => viewport.with_icon(icon),
         Err(_) => viewport, // eframe then shows its default icon; better that than no window (test below)
@@ -94,26 +90,16 @@ enum Msg {
     Outdated(PathBuf, String),
     Archived(PathBuf, Result<PathBuf, String>),
     Restored(Result<PathBuf, String>),
-    // [speed] messages
 
-    // [backup] messages
     BackedUp(Result<loose_ends::Backup, String>),
 
-    // [settings] messages
-
-    // [navigation] messages
     /// Dependency check results of several repos, from one job.
     DepsChecked(Vec<(PathBuf, String)>),
 
-    // [stash] messages
     Stash(gui::stash::StashMsg),
 
-    // [remotes] messages
     /// A row's menu asked to check these repos' remotes (the menu cannot start a job itself).
     CheckRemotes(Vec<PathBuf>),
-
-    // [overview] messages
-
 }
 
 /// The sort column. Saved by name, so the old names (Junk, Idle, Name) must stay.
@@ -170,21 +156,17 @@ struct App {
     remind_gb: u32,
     reminder_on: bool,
     archive_dir: String,
-    // [speed] fields
 
-    // [backup] fields
     backup_dir: String,
     backing_up: Option<gui::backup::BackupDialog>,
     /// Set by a row's menu, where the rows hold `self` borrowed; the dialog opens from it.
     backup_row: std::cell::Cell<Option<PathBuf>>,
 
-    // [settings] fields
     /// The open Settings dialog: the settings being edited, and what the last Save refused.
     settings: Option<(loose_ends::Config, Vec<String>)>,
     /// The settings file could not be read or saved; shown in the toolbar until a Save works.
     config_error: Option<String>,
 
-    // [navigation] fields
     /// Rows must match this to be shown.
     search: String,
     /// The sort column's header was clicked again: sort against its usual direction.
@@ -192,19 +174,15 @@ struct App {
     /// Ticked rows. Actions use only the ones currently shown.
     selected: HashSet<PathBuf>,
 
-    // [stash] fields
     stash_view: Option<gui::stash::StashDialog>,
 
-    // [remotes] fields
     only_remote_problems: bool,
 
-    // [overview] fields
     overview_open: bool,
     /// The folders the running (or last) scan covers, frozen while it runs because the Folders field stays editable.
     overview_roots: Vec<PathBuf>,
     /// Totals after each scan, oldest first, for the "Disk overview" line chart.
     overview_history: Vec<gui::overview::Snapshot>,
-
 }
 
 const SEP: &str = if cfg!(windows) { ";" } else { ":" };
@@ -230,39 +208,28 @@ impl App {
             only_unfinished: false, only_junk: false, only_clones: false,
             cleaning: vec![], pushing: None, tidying: None, restoring: None, archiving: None,
             deps: HashMap::new(), status: String::new(), remind_total, reminder_on: reminder_exists(),
-            // [speed] field init
 
-            // [backup] field init
             backup_dir: get("backup_dir").unwrap_or_else(|| home().join("loose-ends-backups").display().to_string()),
             backing_up: None, backup_row: Default::default(),
 
-            // [settings] field init
             settings: None, config_error: None,
 
-            // [navigation] field init
             search: String::new(), selected: HashSet::new(),
             sort_reversed: storage.and_then(|s| eframe::get_value(s, "sort_reversed")).unwrap_or(false),
 
-            // [stash] field init
             stash_view: None,
 
-            // [remotes] field init
             only_remote_problems: false,
 
-            // [overview] field init
             overview_open: false,
             overview_roots: vec![],
             overview_history: storage.and_then(|s| eframe::get_value(s, "overview_history")).unwrap_or_default(),
-
         };
-        // [settings] after load
         let (cfg, err) = loose_ends::Config::load();
         loose_ends::set_config(cfg);
         app.config_error = err;
 
-        // [overview] after load
         app.overview_roots = app.root_paths();
-
 
         app.start_scan();
         app
@@ -294,7 +261,7 @@ impl App {
     fn upsert(&mut self, rows: Vec<Repo>) {
         for fresh in rows {
             match self.repos.iter_mut().find(|r| r.path == fresh.path) {
-                // [remotes] carry over fields from the old row
+                // Keep the old row's remote health.
                 Some(r) if r.remotes_checked_at.is_some() => *r = loose_ends::carry_remote_health(r, fresh),
 
                 Some(r) => *r = fresh,
@@ -311,11 +278,15 @@ impl App {
     }
 
     fn receive(&mut self) {
+        // Rows go in once per frame: each upsert resolves every row's path, so one per row cost rows² lookups.
+        let mut rows = Vec::new();
         while let Ok(msg) = self.rx.try_recv() {
+            // Any other message sees the rows sent before it (ScanDone drops rows not in the scan).
+            if !matches!(msg, Msg::Row(_)) && !rows.is_empty() { self.upsert(std::mem::take(&mut rows)) }
             match msg {
                 Msg::Row(r) => {
                     self.fresh.insert(r.path.clone());
-                    self.upsert(vec![*r]);
+                    rows.push(*r);
                 }
                 Msg::ScanDone(found) => {
                     self.repos.retain(|r| found.contains(&r.path));
@@ -323,14 +294,10 @@ impl App {
                     self.scanning = false;
                     self.scanned_at = now();
                     self.status = format!("{} repos", self.repos.len());
-                    // [speed] after scan
                     let unchanged = self.repos.iter().filter(|r| r.reused).count();
                     if unchanged > 0 { self.status = format!("{} repos, {unchanged} unchanged", self.repos.len()); }
 
-                    // [overview] after scan
                     self.record_overview();
-
-
                 }
                 Msg::Updated(rows, errors, done) => {
                     self.busy = None;
@@ -363,30 +330,21 @@ impl App {
                         Err(e) => self.status = e,
                     }
                 }
-// [speed] message handling
 
-                // [backup] message handling
                 Msg::BackedUp(res) => {
                     self.busy = None;
                     self.status = res.map_or_else(|e| format!("Backup failed: {e}"), |b| b.summary());
                 }
 
-                // [settings] message handling
-
-                // [navigation] message handling
                 Msg::DepsChecked(rows) => {
                     self.busy = None;
                     self.status = format!("Checked dependencies of {} repo(s).", rows.len());
                     self.deps.extend(rows);
                 }
 
-                // [stash] message handling
                 Msg::Stash(m) => self.stash_message(m),
 
-                // [remotes] message handling
                 Msg::CheckRemotes(repos) => self.check_remotes(repos),
-
-                // [overview] message handling
 
                 Msg::Restored(res) => {
                     self.busy = None;
@@ -400,6 +358,7 @@ impl App {
                 }
             }
         }
+        if !rows.is_empty() { self.upsert(rows) }
     }
 
     fn confirm_clean(&mut self, repos: Vec<PathBuf>) {
@@ -473,23 +432,12 @@ impl eframe::App for App {
         eframe::set_value(storage, "sort", &self.sort);
         eframe::set_value(storage, "remind_gb", &self.remind_gb);
         eframe::set_value(storage, "archive_dir", &self.archive_dir);
-        // [speed] save
 
-        // [backup] save
         eframe::set_value(storage, "backup_dir", &self.backup_dir);
 
-        // [settings] save
-
-        // [navigation] save
         eframe::set_value(storage, "sort_reversed", &self.sort_reversed);
 
-        // [stash] save
-
-        // [remotes] save
-
-        // [overview] save
         eframe::set_value(storage, "overview_history", &self.overview_history);
-
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -519,28 +467,23 @@ impl eframe::App for App {
                 if ui.add_enabled(idle && !fetchable.is_empty(), egui::Button::new("Fetch all"))
                     .on_hover_text("git fetch --all --prune in every repo, so 'behind' and 'not pushed' match the remotes. Uses the network.")
                     .clicked() { self.fetch_rows(fetchable); }
-                // [backup] toolbar buttons
                 if ui.add_enabled(self.busy.is_none(), egui::Button::new("Back up local files…"))
                     .on_hover_text("Pack the files that exist only on this disk (the Only here column) into a .tar.gz").clicked() {
                     self.open_backup(None);
                 }
 
-                // [settings] toolbar buttons
                 self.settings_button(ui, idle);
 
-                // [remotes] toolbar buttons
                 let checkable: Vec<PathBuf> = self.repos.iter().filter(|r| r.main_repo.is_none() && r.remotes > 0).map(|r| r.path.clone()).collect();
                 if ui.add_enabled(idle && !checkable.is_empty(), egui::Button::new("Check remotes"))
                     .on_hover_text("git ls-remote against every remote of every repo, in parallel, to find remotes that were deleted or moved. Never asks for a password. Uses the network.")
                     .clicked() { self.check_remotes(checkable); }
 
-                // [overview] toolbar buttons
                 // shortcut: code that edits the folders and starts a scan in one frame tags that scan with the old folders, capture them in start_scan if a feature does that.
                 if !self.scanning { self.overview_roots = self.root_paths(); }
                 if ui.button("Overview…").on_hover_text("Which repos hold the build output, and how the total changed over time").clicked() {
                     self.overview_open = true;
                 }
-
 
                 if self.scanning {
                     ui.spinner();
@@ -560,13 +503,10 @@ impl eframe::App for App {
                 ui.checkbox(&mut self.only_unfinished, "Only unfinished");
                 ui.checkbox(&mut self.only_junk, "Only with junk");
                 ui.checkbox(&mut self.only_clones, "Only duplicate clones");
-                // [navigation] filter row
                 self.search_box(ui);
 
-                // [remotes] filter row
                 ui.checkbox(&mut self.only_remote_problems, "Only remote problems")
                     .on_hover_text("Repos whose last remote check found a remote that is gone, refused the login or did not answer");
-
 
                 ui.separator();
                 ui.label("Stale after");
@@ -668,13 +608,11 @@ impl eframe::App for App {
                             ui.add_enabled_ui(ready, |ui| {
                                 ui.menu_button("More", |ui| {
                                     let main = r.main_repo.is_none();
-                                    // [backup] row menu items
                                     if ui.add_enabled(!r.local_files.is_empty(), egui::Button::new("Back up local files…"))
                                         .on_hover_text("Pack this repo's files that exist only on this disk into a .tar.gz").clicked() {
                                         self.backup_row.set(Some(r.path.clone())); ui.close();
                                     }
 
-                                    // [stash] row menu items
                                     if ui.add_enabled(r.stashes > 0, egui::Button::new("Stashes…"))
                                         .on_hover_text("See each stash as a patch, apply one, or drop one after saving a backup").clicked() {
                                         let _ = self.tx.send(Msg::Stash(gui::stash::StashMsg::Open(r.path.clone())));
@@ -682,7 +620,6 @@ impl eframe::App for App {
                                         ui.close();
                                     }
 
-                                    // [remotes] row menu items
                                     let checked = r.remotes_checked_at.map_or("never checked".to_string(), |t| format!("last checked {} min ago", (now() - t) / 60));
                                     if ui.add_enabled(main && r.remotes > 0, egui::Button::new("Check remote"))
                                         .on_hover_text(format!("git ls-remote: does each remote of this repo still exist? Uses the network. ({checked})")).clicked() {
@@ -690,7 +627,6 @@ impl eframe::App for App {
                                         ui.ctx().request_repaint();
                                         ui.close();
                                     }
-
 
                                     if ui.add_enabled(main && r.remotes > 0, egui::Button::new("Fetch"))
                                         .on_hover_text("git fetch --all --prune. Uses the network.").clicked() {
@@ -756,8 +692,6 @@ impl eframe::App for App {
                     self.restoring = Some(RestoreDialog { files });
                 }
             });
-            // [backup] bottom rows
-
 
             ui.horizontal(|ui| {
                 ui.label("Weekly reminder (Mondays 10:00) when build output exceeds");
@@ -785,24 +719,14 @@ impl eframe::App for App {
         self.archive_dialog(ui.ctx());
         self.tidy_dialog(ui.ctx());
         self.restore_dialog(ui.ctx());
-        // [speed] dialogs and windows
 
-        // [backup] dialogs and windows
         self.backup_dialog(ui.ctx());
 
-        // [settings] dialogs and windows
         self.settings_dialog(ui.ctx());
 
-        // [navigation] dialogs and windows
-
-        // [stash] dialogs and windows
         self.stash_dialog(ui.ctx());
 
-        // [remotes] dialogs and windows
-
-        // [overview] dialogs and windows
         self.overview_window(ui.ctx());
-
     }
 }
 

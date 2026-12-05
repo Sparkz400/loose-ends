@@ -31,6 +31,7 @@ The window version is `loose-ends`. This tool only reads (--backup only writes i
 
 fn main() {
     let (mut unfinished, mut stale, mut deps, mut dupes, mut local, mut roots) = (false, None::<i64>, false, false, false, Vec::new());
+    let (mut backup, mut no_config, mut show_stashes, mut check_remotes) = (None::<PathBuf>, false, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -38,21 +39,13 @@ fn main() {
             "--outdated" => deps = true,
             "--duplicates" => dupes = true,
             "--local" => local = true,
-            // [speed] flags
-
-            // [backup] flags
-            // The folder is read again under "[backup] after scan".
-            "--backup" => if args.next().is_none() { exit_usage("--backup needs a folder") },
-
-            // [settings] flags
-            "--no-config" => {} // read before the scan
-
-            // [stash] flags
-            "--stashes" => {} // read below from std::env::args, so it needs no variable outside the markers
-
-            // [remotes] flags
-            "--check-remotes" => {} // read after the scan
-
+            "--backup" => match args.next() {
+                Some(d) => backup = Some(d.into()),
+                None => exit_usage("--backup needs a folder"),
+            },
+            "--no-config" => no_config = true,
+            "--stashes" => show_stashes = true,
+            "--check-remotes" => check_remotes = true,
             "--stale" => match args.next().and_then(|d| d.parse().ok()) {
                 Some(d) => stale = Some(d),
                 None => exit_usage("--stale needs a number of days"),
@@ -66,26 +59,22 @@ fn main() {
         roots.push(".".into());
     }
 
-    // [speed] before scan
-
-    // [settings] before scan
-    if !std::env::args().any(|a| a == "--no-config") {
+    if !no_config {
         let (cfg, err) = loose_ends::Config::load();
         if let Some(e) = err { eprintln!("{e}"); }
         loose_ends::set_config(cfg);
     }
 
     let mut repos = scan(&roots);
-    // [speed] after scan
 
     // Before filtering, so --unfinished includes repos whose remote is gone.
-    if std::env::args().any(|a| a == "--check-remotes") { loose_ends::check_all_remotes(&mut repos) }
+    if check_remotes { loose_ends::check_all_remotes(&mut repos) }
 
     repos.retain(|r| (!unfinished || r.unfinished()) && stale.is_none_or(|d| r.stale(loose_ends::config().stale_days_for(&r.path, d))) && (!dupes || !r.clones.is_empty()));
-    // [backup] after the filters, which choose the repos
-    if let Some(dir) = std::env::args().skip_while(|a| a != "--backup").nth(1) {
+    // Backup after the filters, which choose the repos.
+    if let Some(dir) = backup {
         let paths: Vec<PathBuf> = repos.iter().map(|r| r.path.clone()).collect();
-        match loose_ends::backup_local_files(&paths, dir.as_ref()) {
+        match loose_ends::backup_local_files(&paths, &dir) {
             Ok(b) => { println!("{}\n{}", b.summary(), loose_ends::BACKUP_WARNING); return; }
             Err(e) => { eprintln!("backup failed: {e}"); std::process::exit(1); }
         }
@@ -103,15 +92,13 @@ fn main() {
                 println!("    only here: {}  {}", f.path.strip_prefix(&r.path).unwrap_or(&f.path).display(), fmt_bytes(f.size));
             }
         }
-// [stash] per repo output
-        if r.stashes > 0 && std::env::args().any(|a| a == "--stashes") {
+        if r.stashes > 0 && show_stashes {
             match loose_ends::stashes(&r.path) {
                 Ok(list) => for s in list { println!("    stash@{{{}}}  {}  {}  ({} file(s))", s.index, s.date(), s.message, s.files) },
                 Err(e) => println!("    stashes: could not list: {e}"),
             }
         }
 
-        // [remotes] per repo output
         for (name, h) in &r.remote_health {
             if let Some((what, msg)) = h.problem() { println!("    remote {name} {what}: {}", msg.lines().next().unwrap_or("")); }
         }

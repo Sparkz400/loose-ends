@@ -63,14 +63,22 @@ loose-ends never fetches, and it doesn't take git's index lock, so it doesn't in
 
 Download the archive for your system from the [releases](https://github.com/Sparkz400/loose-ends/releases), unpack it, and run `loose-ends` (window) or `loose-ends-cli` (table).
 
-Or install it with a current stable Rust. On Linux, install the windowing libraries first:
+On Linux, to start it from the app menu and see its icon in the dock (Wayland takes both from a `.desktop` file), run this in the unpacked folder:
+
+```sh
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/256x256/apps
+cp loose-ends loose-ends-cli ~/.local/bin/
+cp loose-ends.desktop ~/.local/share/applications/
+cp loose-ends.png ~/.local/share/icons/hicolor/256x256/apps/
+```
+
+The menu entry starts `loose-ends` from your `PATH`, so `~/.local/bin` must be on it (it is on most distributions).
+
+To build from a clone instead, use a current stable Rust and run `cargo build --release`. On Linux, install the windowing libraries first:
 
 ```sh
 sudo apt-get install libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
-cargo install loose-ends
 ```
-
-This puts both `loose-ends` and `loose-ends-cli` in `~/.cargo/bin`. To build from a clone instead, run `cargo build --release`.
 
 ## Usage
 
@@ -148,11 +156,10 @@ A weekly backup can run on Mondays at 10:05 and covers every repo below the scan
 - **Linux reminder:** the reminder is a crontab line you add yourself. Cron needs `DISPLAY` to open a window.
 - **Backup on Windows:** Windows' own `tar` reads paths in the system code page. Repos whose folder path has non-ASCII letters are skipped. So is an included file or folder holding a name with letters that code page has no stand-in for, such as `会议.md`. Both are reported.
 - **Backup of nested repos:** inside a worktree or clone in an ignored folder, only `target`, `node_modules`, `__pycache__` and `.venv` count as build output.
-- **Backup on Linux:** file names go on `tar`'s command line, so a backup of more than about 30,000 single ignored files (such as an in-tree kernel build) fails with "Argument list too long".
 - **Clones deep inside build folders:** a repo more than two folders below a build-named folder (`target/a/b/clone`) is not seen, so that folder counts as build output.
 - **Faster rescans:** a change is seen through modified times and sizes. An edit that keeps both (within the clock's resolution on FAT drives, or a file still held open on NTFS) shows once anything else in the repo changes. A repo with folders more than 64 levels deep is read by git on every scan.
 - **Check remotes:** Archive goes by the last check, so a remote deleted since then is not noticed until you check again. On Linux a remote on a drive that is not mounted looks deleted. The check uses only your own git settings (system, global, and `includeIf` sections that match the repo); from a repo's own `.git/config` it takes nothing but the remote URLs, so no program named there runs. A repo set up with its own ssh key or login in `.git/config` may therefore show a login failure; set it from your global config with an `includeIf` section instead. On Windows, remotes on a network share (`\\server\share`) are not checked: opening one logs in to that computer with your account. Fetch and Push run plain git in the repo, so like git itself they follow the repo's own config: use them on repos you trust.
-- **Window icon on Linux:** under Wayland the dock shows a generic icon. Wayland takes it from a `.desktop` file, which the release does not ship.
+- **Window icon on Linux:** under Wayland the dock shows a generic icon until the `.desktop` file is installed (see [Install](#install)).
 - **No macOS support.**
 
 ## Contributing
