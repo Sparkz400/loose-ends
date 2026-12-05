@@ -280,11 +280,14 @@ pub fn backup_local_files(repos: &[PathBuf], dir: &Path) -> Result<Backup, Strin
     let mut cmd = tar();
     cmd.current_dir(&dir).arg("-czf").arg(file(&out));
     let fail = |msg: String| { let _ = fs::remove_file(&out); Err(msg) };
+    // Like the archive: never through a link someone planted in the backup folder, and (on Linux) readable only by
+    // the user, since the names of secret files are in them.
+    let write = |p: &Path, text: String| std::io::Write::write_all(&mut opts.open(p)?, text.as_bytes());
     let written = if cfg!(windows) {
         lists = vec![out.with_extension("files"), out.with_extension("exclude")];
         let names: String = groups.iter().map(|(parent, names)| format!("-C\n{}\n{}\n", parent.display(), names.join("\n"))).collect();
         cmd.arg("-X").arg(file(&lists[1])).arg("-T").arg(file(&lists[0]));
-        fs::write(&lists[0], names).and_then(|_| fs::write(&lists[1], excludes.join("\n")))
+        write(&lists[0], names).and_then(|_| write(&lists[1], excludes.join("\n")))
     } else {
         for e in &excludes { cmd.args(["--exclude", e]); }
         // GNU tar splits a `-C dir` line in a list at spaces, so each repo folder gets its own NUL-separated list
@@ -294,7 +297,7 @@ pub fn backup_local_files(repos: &[PathBuf], dir: &Path) -> Result<Backup, Strin
             let list = out.with_extension(format!("{i}.files"));
             cmd.arg("-C").arg(parent).arg("-T").arg(&list);
             lists.push(list.clone());
-            fs::write(&list, names.iter().map(|n| format!("{n}\0")).collect::<String>())
+            write(&list, names.iter().map(|n| format!("{n}\0")).collect::<String>())
         })
     };
     if let Err(e) = written {
