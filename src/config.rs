@@ -20,8 +20,6 @@ pub struct Config {
     /// Per-folder stale thresholds in days: a repo below the path uses that threshold.
     /// The longest matching path wins.
     pub stale_overrides: Vec<(String, i64)>,
-    // [settings] more fields
-
 }
 
 /// Windows paths compare case-insensitively; Linux paths don't.
@@ -66,7 +64,6 @@ impl Config {
             .map_or(default, |(_, d)| *d)
     }
 
-    // [settings] more methods (load, save, validate)
     /// `%APPDATA%\loose-ends\config.ron` on Windows, `$XDG_CONFIG_HOME/loose-ends/config.ron`
     /// or `~/.config/loose-ends/config.ron` on Linux. None when the environment names no folder.
     pub fn path() -> Option<PathBuf> {
@@ -160,7 +157,6 @@ impl Config {
             format!("{n:?} usually holds source code. A repo that ignores a whole {n}/ folder gets it offered for cleaning and left out of archives.")
         }).collect()
     }
-
 }
 
 static CONFIG: RwLock<Option<Config>> = RwLock::new(None);

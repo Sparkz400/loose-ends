@@ -4,6 +4,21 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
+### Added
+- The Linux release ships `loose-ends.desktop` and the icon, so the app can be started from the menu and shows its own icon in the dock under Wayland (see Install in the README).
+
+### Fixed
+- The weekly reminder never opened the window when a scan folder ended in a backslash, such as a drive root (`D:\`): Windows handed the program `D:"`.
+- The window no longer stalls while a scan of many repos comes in; the rows are added once per frame instead of once per row.
+- A backup on Linux of more than about 30,000 single ignored files no longer fails with "Argument list too long".
+
+### Changed
+- gitoxide (gix) 0.91.
+- CI runs with a read-only token; only attaching binaries to a release, on tags, can write. Third-party actions are pinned to a commit. The tests that move folders to the real trash now run in CI too.
+- The README no longer offers `cargo install`: the crate is not on crates.io. Build from a clone instead.
+
 ## [0.5.0] - 2026-11-28
 
 ### Added
@@ -70,7 +85,8 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 ### Added
 - First version: per-repo git state and reclaimable build output, clean to the trash.
 
-[Unreleased]: https://github.com/Sparkz400/loose-ends/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Sparkz400/loose-ends/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.6.0
 [0.5.0]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.5.0
 [0.4.1]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.4.1
 [0.4.0]: https://github.com/Sparkz400/loose-ends/releases/tag/v0.4.0
