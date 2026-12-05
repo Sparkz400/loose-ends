@@ -274,26 +274,38 @@ pub fn backup_local_files(repos: &[PathBuf], dir: &Path) -> Result<Backup, Strin
     // tar runs in the backup folder and gets ASCII file names only: Windows' tar would turn letters
     // outside the ANSI code page in a full path (`ā`) into look-alikes, and write somewhere else.
     let file = |p: &Path| p.file_name().expect("named above").to_owned();
-    let lists = [out.with_extension("files"), out.with_extension("exclude")];
+    // Names go to tar in list files, not on the command line, which holds about 32,000 characters on Windows and
+    // about 2 MB on Linux: too few for a repo with thousands of ignored files. Removed again after tar ran.
+    let mut lists = Vec::new();
     let mut cmd = tar();
     cmd.current_dir(&dir).arg("-czf").arg(file(&out));
     let fail = |msg: String| { let _ = fs::remove_file(&out); Err(msg) };
-    if cfg!(windows) {
-        // Windows' command line holds about 32,000 characters, too few for a repo with thousands of ignored files.
+    // Like the archive: never through a link someone planted in the backup folder, and (on Linux) readable only by
+    // the user, since the names of secret files are in them.
+    let write = |p: &Path, text: String| std::io::Write::write_all(&mut opts.open(p)?, text.as_bytes());
+    let written = if cfg!(windows) {
+        lists = vec![out.with_extension("files"), out.with_extension("exclude")];
         let names: String = groups.iter().map(|(parent, names)| format!("-C\n{}\n{}\n", parent.display(), names.join("\n"))).collect();
-        if let Err(e) = fs::write(&lists[0], names).and_then(|_| fs::write(&lists[1], excludes.join("\n"))) {
-            for l in &lists { let _ = fs::remove_file(l); }
-            return fail(format!("backup folder: {e}"));
-        }
         cmd.arg("-X").arg(file(&lists[1])).arg("-T").arg(file(&lists[0]));
+        write(&lists[0], names).and_then(|_| write(&lists[1], excludes.join("\n")))
     } else {
         for e in &excludes { cmd.args(["--exclude", e]); }
-        // shortcut: names go on the command line, which Linux caps at about 2 MB with the pointers, so roughly 30,000 ignored
-        // files; a -T list would lift that, but GNU tar splits its `-C dir` lines at spaces and unquotes backslashes.
-        for (parent, names) in &groups { cmd.arg("-C").arg(parent).args(names); }
+        // GNU tar splits a `-C dir` line in a list at spaces, so each repo folder gets its own NUL-separated list
+        // (names may hold line breaks), and `-C` on the command line applies to the list after it.
+        cmd.args(["--null", "--verbatim-files-from"]);
+        groups.iter().enumerate().try_for_each(|(i, (parent, names))| {
+            let list = out.with_extension(format!("{i}.files"));
+            cmd.arg("-C").arg(parent).arg("-T").arg(&list);
+            lists.push(list.clone());
+            write(&list, names.iter().map(|n| format!("{n}\0")).collect::<String>())
+        })
+    };
+    if let Err(e) = written {
+        for l in &lists { let _ = fs::remove_file(l); }
+        return fail(format!("backup folder: {e}"));
     }
     let res = run(&mut cmd, 3600);
-    if cfg!(windows) { for l in &lists { let _ = fs::remove_file(l); } }
+    for l in &lists { let _ = fs::remove_file(l); }
     match res {
         Ok((true, _, _)) => {}
         Ok((false, _, err)) if err.trim().is_empty() => return fail("tar stopped without a message".into()),
@@ -331,11 +343,7 @@ pub fn scheduled_backup(dir: &Path, roots: &[PathBuf], settings_error: Option<&s
 
 /// `schtasks` arguments that run `exe --backup DIR ROOTS` every Monday at 10:05.
 pub fn windows_backup_args(exe: &Path, dir: &Path, roots: &[PathBuf]) -> Result<Vec<String>, String> {
-    // Backslashes before a closing quote would escape it (`"E:\"`), so they are doubled.
-    let q = |p: &Path| {
-        let s = p.display().to_string();
-        format!("\"{s}{}\"", "\\".repeat(s.len() - s.trim_end_matches('\\').len()))
-    };
+    let q = crate::task_quote;
     let tr = std::iter::once(format!("{} --backup {}", q(exe), q(dir))).chain(roots.iter().map(|r| q(r))).collect::<Vec<_>>().join(" ");
     if tr.encode_utf16().count() > 261 {
         return Err("path to the program plus folders is longer than Windows allows for a task (261 characters); move the program or the backup folder to a shorter path".into());
@@ -628,5 +636,20 @@ mod tests {
         assert_eq!(cron(None), r"5 10 * * 1 '/opt/le' --backup '/b' '/home/u/it'\''s 100\%'");
         assert_eq!(cron(Some("rel")), cron(None));
         assert_eq!(cron(Some("/home/u/my dots")), r"5 10 * * 1 XDG_CONFIG_HOME='/home/u/my dots' '/opt/le' --backup '/b' '/home/u/it'\''s 100\%'");
+    }
+
+    /// More single ignored files than fit on Linux's command line (about 2 MB): the names go to tar in a list.
+    #[cfg(unix)]
+    #[test]
+    fn backs_up_more_files_than_fit_on_a_command_line() {
+        let root = fixture_root("many");
+        let (d, out) = (root.join("app"), root.join("out"));
+        repo(&d, &[("a.txt", "x")], "*.log\n");
+        let pad = "x".repeat(70);
+        for i in 0..40_000 { fs::write(d.join(format!("{i:05}-{pad}.log")), "").unwrap(); }
+        let b = backup_local_files(std::slice::from_ref(&d), &out).unwrap();
+        assert_eq!(b.files, 40_000);
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1, "the name lists are removed");
+        let _ = fs::remove_dir_all(&root);
     }
 }

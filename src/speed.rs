@@ -147,7 +147,7 @@ pub(crate) fn history(path: &Path) -> History {
 
 fn from_gix(path: &Path) -> Result<History, Error> {
     // Read-only. Like git, refuse a repo owned by someone else (dubious ownership): git then reports it.
-    let repo = gix::open::Options::default().bail_if_untrusted(true).open(path)?.to_thread_local();
+    let repo = gix::open::Options::default().bail_if_untrusted(true).open(path)?;
     let last = match repo.head()?.id() {
         Some(id) => Some(id.object()?.peel_to_commit()?.time()?.seconds),
         None => None, // no commits yet

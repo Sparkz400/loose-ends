@@ -9,24 +9,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod config;
 pub use config::{Config, config, set_config};
 
-// ---- feature modules: each feature declares its own module under its marker ----
-// [speed] modules
+// ---- feature modules ----
 mod speed;
 
-// [backup] modules
 mod backup;
 pub use backup::{BACKUP_TASK, BACKUP_WARNING, Backup, backup_cron_line, backup_local_files, scheduled_backup, windows_backup_args};
 
-// [stash] modules
 mod stash;
 pub use stash::{Stash, apply_stash, drop_stash, main_worktree, stash_patch, stashes};
 
-// [remotes] modules
 mod remotes;
 pub use remotes::{RemoteHealth, carry_remote_health, check_all_remotes};
-
-// [settings] modules
-
 
 /// Folder names that count as rebuildable build output. A folder is only offered for
 /// cleaning when git also reports it as a whole ignored directory, so a tracked `bin/` is safe.
@@ -76,23 +69,18 @@ pub struct Repo {
     /// git does not back them up, so they exist only on this disk.
     pub local_files: Vec<Junk>,
     pub error: Option<String>,
-    // [speed] fields
     /// Hash of what `status` depends on, taken right before it ran (0: unknown). See `fingerprint_with`.
     pub fingerprint: u64,
     /// The last scan kept this row because its fingerprint was unchanged. Not saved.
     #[serde(skip)]
     pub reused: bool,
 
-    // [stash] fields
-
-    // [remotes] fields
     /// Result of the last remote check, per remote name. Empty until the user asks (it needs the network).
     pub remote_health: Vec<(String, RemoteHealth)>,
     /// When that check ran, in seconds since 1970.
     pub remotes_checked_at: Option<i64>,
     /// The remotes' names, as `git remote` lists them, so a rescan drops the health of a removed one.
     pub remote_names: Vec<String>,
-
 }
 
 impl Repo {
@@ -137,7 +125,6 @@ impl Repo {
         if self.upstream.is_none() && self.last_commit.is_some() && self.remotes > 0 && self.branch != "(detached)" { s.push("no upstream".into()); }
         if self.stashes > 0 { s.push(format!("{} stash", self.stashes)); }
         if !self.clones.is_empty() { s.push(format!("{} other clone(s)", self.clones.len())); }
-        // [remotes] state text
         s.extend(self.remote_health.iter().filter_map(|(n, h)| h.problem().map(|(what, _)| format!("remote '{n}' {what}"))));
 
         if s.is_empty() { "clean".into() } else { s.join(", ") }
@@ -433,7 +420,7 @@ pub fn status(path: &Path) -> Repo {
 
 pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
     let rows = std::sync::Mutex::new(Vec::new());
-    scan_each(roots, |r| rows.lock().unwrap().push(r));
+    scan_each_cached(roots, &[], |r| rows.lock().unwrap().push(r));
     let mut repos = rows.into_inner().unwrap();
     repos.sort_by(|a, b| a.path.cmp(&b.path));
     link(&mut repos);
@@ -441,15 +428,10 @@ pub fn scan(roots: &[PathBuf]) -> Vec<Repo> {
 }
 
 /// Like [`scan`], but hands over each repo as soon as it is read, so a slow repo doesn't hold
-/// back the others. Returns every repo path found. The caller runs [`link`] on its collection.
-pub fn scan_each(roots: &[PathBuf], on_repo: impl Fn(Repo) + Sync + Send) -> Vec<PathBuf> {
-    scan_each_cached(roots, &[], on_repo)
-}
-
-/// [`scan_each`] that may reuse rows of `previous` (the last scan's results) for repos that
+/// back the others, and may reuse rows of `previous` (the last scan's results) for repos that
 /// did not change. Rows from here are for display only: every action re-checks git first.
+/// Returns every repo path found. The caller runs [`link`] on its collection.
 pub fn scan_each_cached(roots: &[PathBuf], previous: &[Repo], on_repo: impl Fn(Repo) + Sync + Send) -> Vec<PathBuf> {
-    let _ = previous; // [speed] reuse unchanged rows
     let paths = find_repos(roots);
     let cfg = config();
     paths.par_iter().for_each(|p| on_repo(speed::status_cached(p, previous, &paths, &cfg)));
@@ -992,13 +974,17 @@ pub fn archive(path: &Path, dir: &Path, last_check: &[(String, RemoteHealth)]) -
 
 pub const TASK_NAME: &str = "loose-ends-reminder";
 
+/// A path quoted for a Task Scheduler command line. Backslashes before the closing quote would escape it
+/// (`"D:\"` reaches the program as `D:"`), so they are doubled.
+pub(crate) fn task_quote(p: &Path) -> String {
+    let s = p.display().to_string();
+    format!("\"{s}{}\"", "\\".repeat(s.len() - s.trim_end_matches('\\').len()))
+}
+
 /// `schtasks` arguments that run `exe --remind GB <roots>` every Monday at 10:00.
 pub fn windows_reminder_args(exe: &Path, gb: u32, roots: &[PathBuf]) -> Result<Vec<String>, String> {
-    let mut tr = format!("\"{}\" --remind {gb}", exe.display());
-    for r in roots {
-        tr.push_str(&format!(" \"{}\"", r.display()));
-    }
-    if tr.len() > 261 {
+    let tr = std::iter::once(format!("{} --remind {gb}", task_quote(exe))).chain(roots.iter().map(|r| task_quote(r))).collect::<Vec<_>>().join(" ");
+    if tr.encode_utf16().count() > 261 {
         return Err("path to the program plus folders is longer than Windows allows for a task (261 characters); move the program to a shorter path".into());
     }
     Ok(["/Create", "/F", "/SC", "WEEKLY", "/D", "MON", "/ST", "10:00", "/TN", TASK_NAME, "/TR", &tr].map(String::from).to_vec())
@@ -1061,6 +1047,9 @@ mod tests {
     fn reminder_commands() {
         let a = windows_reminder_args(Path::new(r"C:\Tools\loose-ends.exe"), 20, &[PathBuf::from(r"D:\Dev")]).unwrap();
         assert_eq!(a.last().unwrap(), r#""C:\Tools\loose-ends.exe" --remind 20 "D:\Dev""#);
+        // A drive root must reach the program as `D:\`, not `D:"`.
+        let a = windows_reminder_args(Path::new(r"C:\Tools\loose-ends.exe"), 20, &[PathBuf::from(r"D:\"), PathBuf::from(r"E:\code")]).unwrap();
+        assert_eq!(a.last().unwrap(), r#""C:\Tools\loose-ends.exe" --remind 20 "D:\\" "E:\code""#);
         assert!(windows_reminder_args(Path::new(&"x".repeat(300)), 20, &[]).is_err());
         assert_eq!(cron_line(Path::new("/opt/le"), 5, &[PathBuf::from("/home/u/dev")]), "0 10 * * 1 DISPLAY=:0 '/opt/le' --remind 5 '/home/u/dev'");
     }
